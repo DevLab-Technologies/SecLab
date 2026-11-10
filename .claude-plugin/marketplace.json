@@ -1,0 +1,13 @@
+{
+  "name": "seclab-local",
+  "owner": {
+    "name": "SecLab"
+  },
+  "plugins": [
+    {
+      "name": "seclab",
+      "source": "./",
+      "description": "Continuous, incremental security verification for your own backend, web and mobile apps."
+    }
+  ]
+}

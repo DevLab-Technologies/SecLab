@@ -1,0 +1,10 @@
+{
+  "name": "seclab",
+  "version": "0.1.0",
+  "description": "Continuous, incremental security verification for your own backend, web and mobile apps: code scanning, per-screen and per-endpoint security test generation, execution, result logging, and change tracking between scans.",
+  "author": {
+    "name": "SecLab"
+  },
+  "license": "MIT",
+  "keywords": ["security", "sast", "dast", "owasp", "asvs", "masvs", "testing"]
+}
