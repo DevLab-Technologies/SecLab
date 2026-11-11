@@ -18,12 +18,16 @@ SecLab maps every API endpoint, web screen and mobile screen, audits the source 
 ## Install
 
 ```bash
-claude plugin marketplace add /Users/elkhayyat/Dev/SecLab
+claude plugin marketplace add DevLab-Technologies/SecLab
 ```
 
 ```bash
-claude plugin install seclab@seclab-local
+claude plugin install seclab@devlab
 ```
+
+The repository is private: installing and updating need read access to it through your git credentials (SSH key or `gh auth login`). For background auto-updates, also set `GITHUB_TOKEN` or `GH_TOKEN` with access to the repository; otherwise run `claude plugin update seclab@devlab`.
+
+To work on the plugin itself, add your clone as the marketplace instead: `claude plugin marketplace add ./SecLab`.
 
 Requirements: Python 3.9+. Per stack, as needed: `pytest`+`httpx` or the project's JS test runner for APIs, Playwright for web screens, Maestro for mobile screens. Optional, used when installed: `gitleaks`, `osv-scanner`, `pip-audit`, `npm audit`, `semgrep` with local rules.
 

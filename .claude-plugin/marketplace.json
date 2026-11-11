@@ -1,7 +1,7 @@
 {
-  "name": "seclab-local",
+  "name": "devlab",
   "owner": {
-    "name": "SecLab"
+    "name": "DevLab Technologies"
   },
   "plugins": [
     {
