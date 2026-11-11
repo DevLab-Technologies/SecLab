@@ -6,7 +6,7 @@ Binding for every SecLab agent and every generated test. A test that breaks one 
 
 1. Only send traffic to hosts that pass `seclab.py guard --url <url>`. This includes redirects: if a response redirects to a host that is not allowed, do not follow it.
 2. Never test production. If anything suggests a target is production (real customer data, production domain, payment provider live keys), stop and ask the user.
-3. Respect `rules.avoid_paths` and `rules.max_requests_per_second` from `.seclab/config.json`.
+3. Respect `rules.avoid_paths` and `rules.max_requests_per_second` from `.seclab/config.json`. When runners execute in parallel, each one stays within the share given in its assignment, so the total never exceeds the configured limit.
 4. Only use the test accounts declared in `config.accounts`, reading credentials from the named environment variables at run time. Never write credential values into tests, evidence, results or reports.
 
 ## Verification, not exploitation

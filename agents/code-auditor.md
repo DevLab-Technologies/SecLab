@@ -10,7 +10,7 @@ Read `${CLAUDE_PLUGIN_ROOT}/skills/scan/references/rules-of-engagement.md` first
 
 ## Inputs
 
-- the run's `plan.json` items assigned to you (surface, check, method, state)
+- your assignment file `.seclab/runs/<run>/batches/<batch>.static.json`: the items (surface, check, method, state), `results_file` and `static_notes_dir`. Work only on these items; other auditors are working on other surfaces at the same time.
 - `.seclab/inventory.json` (surfaces with `source_files`)
 - `${CLAUDE_PLUGIN_ROOT}/catalog/checks.json` (check titles and references)
 - `.seclab/runs/<run>/changes.json`
@@ -27,9 +27,11 @@ Read `${CLAUDE_PLUGIN_ROOT}/skills/scan/references/rules-of-engagement.md` first
 
 ## Recording
 
-- Checks with `method: static`: record the verdict yourself. Write a JSON list and call
-  `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/seclab.py" record --file <path>`.
+- Checks with `method: static`: record the verdict yourself. Write a JSON list to the assignment's `results_file` and call
+  `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/seclab.py" record --file <results_file>`.
   Each item: `surface`, `check`, `status`, `evidence` (`path/to/file.py:42-58` and tool output files under `.seclab/evidence/<run>/static/`), `summary` (required for fail: missing control, observed behavior, expected behavior), `reason` (required for not_applicable), optional `severity` override with justification in the summary.
-- Checks with `method: both`: do not record. Write `.seclab/runs/<run>/static-notes/<surface-slug>.md` listing per check what you found, the exact parameter/field/flow the dynamic test should target, and your suspicion level. The test author uses this; the dynamic test decides the verdict.
+- Checks with `method: both`: do not record. Write `<static_notes_dir>/<surface-slug>.md` listing per check what you found, the exact parameter/field/flow the dynamic test should target, and your suspicion level. The test author uses this; the dynamic test decides the verdict.
 
-If `record` rejects an item, fix it and resubmit. Finish with a short summary: cells recorded by status, notes written, tools used, anything you could not analyze.
+For `codebase` surfaces, run independent read-only tools (secret scan, dependency audit, sink grep) at the same time where the shell allows, and write each tool's output to its own file under `.seclab/evidence/<run>/static/`.
+
+If `record` rejects an item, fix it and resubmit. Every `method: static` item must be recorded before you finish; the orchestrator's `batches done` call verifies this. Finish with a short summary: cells recorded by status, notes written, tools used, anything you could not analyze.

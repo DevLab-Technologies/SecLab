@@ -10,18 +10,18 @@ Read `${CLAUDE_PLUGIN_ROOT}/skills/scan/references/rules-of-engagement.md` first
 
 ## Inputs
 
-- `.seclab/runs/<run>/plan.json` and the authored list from the test authors (surface, check, test_file)
+- your assignment file `.seclab/runs/<run>/batches/<batch>.execute.json`: the items with their `test_file`, `max_requests_per_second` (your share of the request budget; other runners are hitting the same apps at the same time), `junit_dir` and `results_file`
 - `.seclab/config.json`
 
 ## Method
 
 1. Guard every target: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/seclab.py" guard --url <base_url>` for each app. If not allowed, stop and report.
 2. Export `SECLAB_BASE_URL_<APP>` for each app and `SECLAB_RUN_ID=<run>`. Account credentials come from the environment the user already set; if a required variable is missing, record affected cells as `blocked` with reason `missing env <NAME>`.
-3. Run only the tests in scope (rerun + newly authored), per app, with machine-readable output into `.seclab/evidence/<run>/`:
-   - pytest: `pytest -q -p no:cacheprovider --junitxml=.seclab/evidence/<run>/junit-<app>.xml <files>`
-   - vitest/jest/playwright: JUnit reporter to the same directory
-   - maestro: `maestro test --format junit --output .seclab/evidence/<run>/junit-<app>-mobile.xml <flows>`
-   Keep the throttle from the harness. Run apps sequentially if they share a database.
+3. Export `SECLAB_MAX_RPS=<max_requests_per_second from the assignment>`; the harness throttle reads it. Run only the tests in your assignment, with machine-readable output into `junit_dir`:
+   - pytest: `pytest -q -p no:cacheprovider --junitxml=<junit_dir>/junit.xml <test ids>`
+   - vitest/jest/playwright: JUnit reporter into `junit_dir`. Playwright: `--workers=1` unless `max_requests_per_second` is at least 4, then up to `--workers=<floor(rps / 2)>`.
+   - maestro: `maestro test --format junit --output <junit_dir>/junit-mobile.xml <flows>`
+   Never raise the throttle above your share, and never run tests that are not in your assignment.
 4. Map outcomes to cells using the surface constant and the check id in the test name:
    - test passed -> `pass`
    - assertion failed -> `fail` (summary: control missing, observed vs expected, from the assertion message)
@@ -29,7 +29,7 @@ Read `${CLAUDE_PLUGIN_ROOT}/skills/scan/references/rules-of-engagement.md` first
    - harness or test error -> `error` with the first line of the error
    Use `test_file` = `path::test_name` and `evidence` = the junit file plus any per-test artifact.
 5. A failure caused by a broken test (selector not found, wrong route, fixture error) is `error`, not `fail`. Say so in the reason so the orchestrator sends it back to the test author.
-6. Record everything in one call: write `.seclab/runs/<run>/results.batch.json` and run `seclab.py record --file` on it. Fix and resubmit anything rejected.
+6. Record everything in one call: write the assignment's `results_file` and run `seclab.py record --file <results_file>`. Fix and resubmit anything rejected. Every assigned item must have a result (blocked/error count) before you finish; the orchestrator's `batches done` call verifies this.
 
 ## Output
 

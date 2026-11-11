@@ -9,12 +9,12 @@ The test's pass/fail must mean **control present / control missing**. A test tha
 ## Shared harness
 
 Create once per app and reuse:
-- `.seclab/tests/<app>/seclab_harness.(py|ts)`: base URL lookup, a guard that refuses non-allowed hosts (call `seclab.py guard --url` once at session start, or reimplement the host allow-list from config), login helpers per account label, a request throttle honoring `max_requests_per_second`, evidence capture with token redaction, and cleanup registration.
+- `.seclab/tests/<app>/seclab_harness.(py|ts)`: base URL lookup, a guard that refuses non-allowed hosts (call `seclab.py guard --url` once at session start, or reimplement the host allow-list from config), login helpers per account label, a request throttle honoring `SECLAB_MAX_RPS` when set (the runner's share of the budget; several runners run at once) and `rules.max_requests_per_second` otherwise, evidence capture with token redaction, and cleanup registration.
 
 ## API endpoints (backend)
 
 Prefer the project's language so the team can maintain the tests:
-- Python projects: `pytest` + `httpx`. Run with `pytest -q --junitxml=<evidence>/junit-<app>.xml`.
+- Python projects: `pytest` + `httpx`. The runner passes `--junitxml=<junit_dir>/junit.xml` from its assignment.
 - Node/TS projects: `vitest` or `jest` + `fetch`/`undici` (or `supertest` against a running server). Emit JUnit XML.
 - Other stacks: `pytest` + `httpx` is the fallback; it only needs Python.
 
@@ -54,3 +54,10 @@ For dynamic screen checks, use Maestro flows (`.seclab/tests/<app>/flows/*.yaml`
 ## Mapping results
 
 The runner maps each executed test to (surface, check) by the check id in the test name and the surface id in a module-level constant: `SECLAB_SURFACE = "api:GET /api/orders/{id}"` (Python) or `export const SECLAB_SURFACE = ...` (TS), or in a Maestro flow's header comment `# seclab-surface: mobile:ProfileScreen`.
+
+## Parallel-safe tests
+
+Several runners execute tests for the same app at the same time.
+- Make every test independent: no ordering between tests, no shared module-level state, and unique names for anything it creates (include the `SECLAB_SURFACE` slug and a random suffix).
+- Log in per test or per file, not once per session across files; a test must not depend on another runner's session.
+- Tests for `isolation: exclusive` checks (AUTHN-03 lockout, SESS-02 session revocation, RATE-01 rate limiting) run alone. Put them in the surface's file like any other test; the scheduler runs them last.

@@ -44,14 +44,32 @@ Test-account credentials are read from environment variables named in the config
 ## Pipeline
 
 ```
-snapshot -> inventory -> static -> author -> execute -> findings -> report
-   |            |           |         |         |           |
- file hashes  surface-   code-     test-     test-      new / open /
- + diff vs    mapper     auditor   author    runner     fixed / regressed
- last scan    agent      agent     agents    agent
+snapshot -> inventory -> [ static -> author -> execute ] x N batches -> findings -> report
+   |            |                 |         |         |                    |
+ file hashes  one surface-     code-     test-     test-              new / open /
+ + diff vs    mapper per app   auditor   author    runner             fixed / regressed
+ last scan    (parallel)
 ```
 
 Each phase is checkpointed in `.seclab/runs/<run>/run.json`; an interrupted scan resumes at the first unfinished phase.
+
+## Parallel execution
+
+The plan is split into batches of whole surfaces, and each batch moves through static audit, test authoring and execution on its own, so one batch can execute while others are still being audited or authored. `seclab.py batches next` hands out work within these limits from `rules` in `config.json`:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `max_parallel_agents` | 4 | Agents working at once, across all stages |
+| `max_parallel_execute` | same as agents | Runners hitting the apps at once; also capped at `max_requests_per_second`, which is split evenly between them |
+| `mobile_devices` | 1 | Mobile runners at once (one per simulator/emulator) |
+
+Ordering is kept only where it is needed:
+- Each app's shared test harness is written once, before that app's tests are authored.
+- Checks that disturb shared test accounts (lockout, rate limiting, session revocation; `"isolation": "exclusive"` in the catalog) run after all other batches, one app at a time.
+- A stage only counts as finished when its results are in the ledger. A failed agent's work goes back in the queue, up to 3 attempts.
+- Every command that writes holds a workspace lock, so parallel agents never lose each other's results.
+
+Set `max_parallel_execute` to 1 if the app allows one session per account or tests share mutable state.
 
 ## Workspace layout (in the target project)
 
@@ -65,7 +83,8 @@ Each phase is checkpointed in `.seclab/runs/<run>/run.json`; an interrupted scan
   tests/<app>/         generated security tests (commit these)
   evidence/<run>/      raw outputs, screenshots (git-ignored)
   baselines/<run>.json file-hash manifest of each completed scan
-  runs/<run>/          run.json, snapshot, changes, plan, results.jsonl, report.md
+  runs/<run>/          run.json, snapshot, changes, plan, batches.json, results.jsonl, report.md
+  runs/<run>/batches/  per-batch assignment files and agent outputs
   REPORT.md            latest report
 ```
 
@@ -90,7 +109,8 @@ Coverage is measured against the catalog and the mapped surfaces. It shows what 
 `scripts/seclab.py` (stdlib only) handles all bookkeeping deterministically:
 
 ```
-init | guard | run start|show|phase|finish | snapshot | inventory | plan | record | coverage | findings sync|list|accept | report | status
+init | guard | run start|show|phase|finish | snapshot | inventory | plan | record
+batches create|next|done|release|status | coverage | findings sync|list|accept | report | status
 ```
 
 Tests:

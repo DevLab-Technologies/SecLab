@@ -11,17 +11,21 @@ script owns everything that must be exact and repeatable:
   snapshot    hash the source tree and diff it against the last completed scan
   inventory   validate and merge the surface inventory, mark changed surfaces
   plan        build the work queue that brings coverage to 100%
-  record      append one test result to the ledger
+  record      append test results to the ledger
+  batches     split the plan into parallel work batches and schedule them
   coverage    compute the coverage matrix and list gaps
   findings    update finding lifecycle (new / open / fixed / regressed)
   report      write the markdown report for a run
   status      one-screen summary
 
-Python 3.9+, standard library only. All writes are atomic (temp file + rename).
+Python 3.9+, standard library only. All writes are atomic (temp file + rename),
+and every command that writes holds an exclusive lock on the workspace, so
+parallel agents can call it at the same time without losing updates.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
@@ -30,8 +34,9 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 from urllib.parse import urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -117,6 +122,39 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+@contextlib.contextmanager
+def workspace_lock(lock_path: Path) -> Iterator[None]:
+    """Exclusive inter-process lock. Every writing command runs inside it, so
+    read-modify-write cycles on ledger/findings/batches never interleave."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as fh:
+        try:
+            import fcntl
+        except ImportError:  # Windows
+            import msvcrt
+            import time
+            for _ in range(600):
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise SeclabError(f"Timed out waiting for {lock_path}")
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 # -------------------------------------------------------------------- workspace
 
 class Workspace:
@@ -139,6 +177,8 @@ class Workspace:
     def runs_dir(self) -> Path: return self.dir / "runs"
     @property
     def baselines_dir(self) -> Path: return self.dir / "baselines"
+    @property
+    def lock_path(self) -> Path: return self.dir / ".lock"
 
     def run_dir(self, run_id: str) -> Path:
         return self.runs_dir / run_id
@@ -208,6 +248,9 @@ CONFIG_TEMPLATE: Dict[str, Any] = {
     ],
     "rules": {
         "max_requests_per_second": 5,
+        "max_parallel_agents": 4,
+        "max_parallel_execute": None,
+        "mobile_devices": 1,
         "allow_state_changes": False,
         "avoid_paths": ["/logout"],
         "ignore_globs": [],
@@ -229,7 +272,7 @@ def cmd_init(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
         created.append(str(ws.state_path))
     gi = ws.dir / ".gitignore"
     if not gi.exists():
-        gi.write_text("evidence/\nruns/*/scratch/\n", encoding="utf-8")
+        gi.write_text("evidence/\nruns/*/scratch/\n.lock\n", encoding="utf-8")
         created.append(str(gi))
     return {"workspace": str(ws.dir), "created": created, "config": str(ws.config_path)}
 
@@ -272,6 +315,14 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
                 problems.append(f"app {app.get('name')!r}: base_url host {host!r} is not in allowed_hosts")
     if not cfg.get("allowed_hosts"):
         problems.append("allowed_hosts is empty")
+    rules = cfg.get("rules") or {}
+    for key in ("max_parallel_agents", "max_parallel_execute", "mobile_devices"):
+        val = rules.get(key)
+        if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < 1):
+            problems.append(f"rules.{key} must be a positive integer or null")
+    rps = rules.get("max_requests_per_second")
+    if rps is not None and (not isinstance(rps, (int, float)) or isinstance(rps, bool) or rps <= 0):
+        problems.append("rules.max_requests_per_second must be a positive number")
     return problems
 
 
@@ -312,7 +363,11 @@ def cmd_run(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
         active = state.get("active_run")
         if active and not args.new:
             run = read_json(ws.run_dir(active) / "run.json")
-            return {"resumed": True, "run": run, "next_phase": next_phase(run)}
+            # The agents of the interrupted session are gone; hand their
+            # batches back to the scheduler without counting it as a failure.
+            released = release_interrupted(ws, active)
+            return {"resumed": True, "run": run, "next_phase": next_phase(run),
+                    "released_batches": released}
         if active and args.new:
             old = read_json(ws.run_dir(active) / "run.json")
             old["status"] = "abandoned"
@@ -417,14 +472,23 @@ def is_ignored(rel: str, ignores: List[str]) -> bool:
     return any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(os.path.basename(rel), pat) for pat in ignores)
 
 
+def _hash_file(path: Path) -> Optional[str]:
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def hash_tree(root: Path, ignores: List[str]) -> Dict[str, str]:
-    manifest = {}
-    for rel in list_files(root, ignores):
-        try:
-            manifest[rel] = sha256_bytes((root / rel).read_bytes())
-        except OSError:
-            continue
-    return manifest
+    files = list_files(root, ignores)
+    workers = min(32, (os.cpu_count() or 4) * 2)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        digests = pool.map(lambda rel: _hash_file(root / rel), files)
+    return {rel: d for rel, d in zip(files, digests) if d is not None}
 
 
 def git_head(root: Path) -> Optional[str]:
@@ -501,11 +565,15 @@ def cmd_inventory(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = ws.config()
     apps = {a["name"]: a for a in cfg.get("apps", [])}
 
-    incoming = read_json(Path(args.file))
-    if isinstance(incoming, dict):
-        incoming = incoming.get("surfaces", [])
-    if not isinstance(incoming, list):
-        raise SeclabError("Inventory file must be a list of surfaces or {\"surfaces\": [...]}")
+    # One file per surface-mapper; parallel mappers each write their own.
+    incoming: List[Dict[str, Any]] = []
+    for name in args.file:
+        part = read_json(Path(name))
+        if isinstance(part, dict):
+            part = part.get("surfaces", [])
+        if not isinstance(part, list):
+            raise SeclabError(f"{name} must be a list of surfaces or {{\"surfaces\": [...]}}")
+        incoming.extend(part)
 
     # Every app always has a codebase surface so code-level checks are planned.
     for name, app in apps.items():
@@ -649,7 +717,8 @@ def cmd_plan(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
             queue.append({
                 "surface": sid, "kind": surface["kind"], "app": surface["app"],
                 "check": check["id"], "check_title": check["title"], "method": check["method"],
-                "severity": check["severity"], "state": st, "action": action,
+                "severity": check["severity"], "isolation": check.get("isolation", "shared"),
+                "state": st, "action": action,
                 "previous_status": cell["status"] if cell else None,
                 "test_file": cell.get("test_file") if cell else None,
             })
@@ -678,6 +747,17 @@ def cmd_record(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
                     "reason": args.reason, "test_file": args.test_file, "evidence": args.evidence,
                     "severity": args.severity, "summary": args.summary}]
 
+    accepted, rejected = apply_records(ws, run_id, records)
+    out = {"run": run_id, "accepted": accepted, "rejected": rejected}
+    if rejected:
+        out["exit"] = 2
+    return out
+
+
+def apply_records(ws: Workspace, run_id: str, records: List[Dict[str, Any]]) -> Any:
+    """Validate and store results. Each accepted entry gets a ledger sequence
+    number, so the scheduler can tell results recorded after a batch
+    generation was created from older ones in the same run."""
     catalog = catalog_with_extras(ws)
     checks = {c["id"]: c for c in catalog["checks"]}
     surfaces = ws.inventory().get("surfaces", {})
@@ -690,23 +770,22 @@ def cmd_record(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
             rejected.append({"record": r, "error": err})
             continue
         surface = surfaces[r["surface"]]
+        ledger["seq"] = ledger.get("seq", 0) + 1
         entry = {
             "surface": r["surface"], "check": r["check"], "status": r["status"],
             "reason": r.get("reason"), "summary": r.get("summary"),
             "test_file": r.get("test_file"), "evidence": r.get("evidence"),
             "severity": r.get("severity") or checks[r["check"]]["severity"],
             "surface_hash": surface["hash"], "catalog_version": catalog["version"],
-            "run": run_id, "at": now_iso(),
+            "run": run_id, "at": now_iso(), "seq": ledger["seq"],
         }
         cells[cell_key(r["surface"], r["check"])] = entry
         append_jsonl(ws.run_dir(run_id) / "results.jsonl", entry)
         accepted += 1
-    ledger["updated_at"] = now_iso()
-    write_json(ws.ledger_path, ledger)
-    out = {"run": run_id, "accepted": accepted, "rejected": rejected}
-    if rejected:
-        out["exit"] = 2
-    return out
+    if accepted:
+        ledger["updated_at"] = now_iso()
+        write_json(ws.ledger_path, ledger)
+    return accepted, rejected
 
 
 def validate_record(r: Dict[str, Any], surfaces: Dict[str, Any], checks: Dict[str, Any]) -> Optional[str]:
@@ -738,6 +817,461 @@ def cmd_coverage(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     if args.require is not None and cov["percent"] < args.require:
         out["exit"] = 4
     return out
+
+
+# ---------------------------------------------------------------------- batches
+#
+# The plan is split into batches that agents work on in parallel. A batch
+# holds whole surfaces of one app (a surface is never split, so two agents
+# never write the same test file) and moves through its own stages:
+#
+#   static  -> code-auditor  (method static, and `both` cells being authored)
+#   author  -> test-author   (dynamic/both cells that need a new or updated test)
+#   execute -> test-runner   (every dynamic/both cell of the batch)
+#
+# Batches do not wait for each other: batch 2 can be authoring while batch 1
+# executes. Two synthetic batch kinds add the only ordering that is needed:
+#
+#   h-<app>  writes the app's shared test harness once, before any author
+#            stage of that app, so parallel authors never race on it.
+#   x-<app>  executes the app's `isolation: exclusive` checks (lockout, rate
+#            limiting, session revocation) after every other batch finished,
+#            one app at a time, because they disturb shared test accounts.
+#
+# `batches next` claims work within the configured limits and `batches done`
+# verifies it against the ledger before a stage counts as finished.
+
+STAGES = ["harness", "static", "author", "execute"]
+STAGE_AGENT = {"harness": "seclab:test-author", "static": "seclab:code-auditor",
+               "author": "seclab:test-author", "execute": "seclab:test-runner"}
+# Later stages first, so in-flight batches finish and results land early.
+STAGE_PRIORITY = {"harness": 0, "execute": 1, "author": 2, "static": 3}
+TERMINAL = ("done", "failed")
+MAX_ATTEMPTS = 3
+
+
+def in_static(item: Dict[str, Any]) -> bool:
+    return item["method"] == "static" or (item["method"] == "both" and item["action"] == "author")
+
+
+def in_author(item: Dict[str, Any]) -> bool:
+    return item["method"] in ("dynamic", "both") and item["action"] == "author"
+
+
+def in_execute(item: Dict[str, Any]) -> bool:
+    return item["method"] in ("dynamic", "both")
+
+
+def is_exclusive(item: Dict[str, Any]) -> bool:
+    return item.get("isolation") == "exclusive"
+
+
+def item_key(item: Dict[str, Any]) -> str:
+    return cell_key(item["surface"], item["check"])
+
+
+def batches_path(ws: Workspace, run_id: str) -> Path:
+    return ws.run_dir(run_id) / "batches.json"
+
+
+def load_batches(ws: Workspace, run_id: str) -> Dict[str, Any]:
+    data = read_json(batches_path(ws, run_id))
+    if not data:
+        raise SeclabError("No batches for this run. Run `plan` then `batches create`.")
+    return data
+
+
+def batch_limits(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    rules = cfg.get("rules") or {}
+    agents = rules.get("max_parallel_agents") or 4
+    rps = float(rules.get("max_requests_per_second") or 5)
+    # Every concurrent runner gets an equal share of the request budget, and
+    # never less than one request per second.
+    execute = min(agents, rules.get("max_parallel_execute") or agents, max(1, int(rps)))
+    return {"max_parallel_agents": agents, "execute_slots": execute,
+            "mobile_execute_slots": rules.get("mobile_devices") or 1,
+            "rps_per_runner": round(rps / execute, 2), "rps_exclusive": rps}
+
+
+def new_stage() -> Dict[str, Any]:
+    return {"status": "pending", "attempts": 0, "at": None, "note": None}
+
+
+def cmd_batches(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
+    ws.require()
+    run_id = active_run_id(ws, args.run)
+    action = args.action
+    if action == "create":
+        return batches_create(ws, run_id, args)
+    data = load_batches(ws, run_id)
+    if action == "status":
+        return batches_status(ws, data)
+    if action == "next":
+        return batches_next(ws, run_id, data)
+    if not args.batch or not args.stage:
+        raise SeclabError(f"`batches {action}` needs --batch and --stage")
+    batch = data["batches"].get(args.batch)
+    if batch is None:
+        raise SeclabError(f"Unknown batch {args.batch}")
+    stage = batch["stages"].get(args.stage)
+    if stage is None:
+        raise SeclabError(f"Batch {args.batch} has no {args.stage} stage; it has {list(batch['stages'])}")
+    if stage["status"] != "running":
+        raise SeclabError(f"{args.batch}/{args.stage} is {stage['status']}, not running; claim it with `batches next`")
+    if action == "done":
+        return batches_done(ws, run_id, data, batch, args)
+    if action == "release":
+        return batches_release(ws, run_id, data, batch, args)
+    raise SeclabError(f"Unknown batches action {action}")
+
+
+def batches_create(ws: Workspace, run_id: str, args: argparse.Namespace) -> Dict[str, Any]:
+    plan = read_json(ws.run_dir(run_id) / "plan.json")
+    if not plan:
+        raise SeclabError("Run `plan` before `batches create`.")
+    old = read_json(batches_path(ws, run_id))
+    if old and not args.replace and not batches_complete(old):
+        raise SeclabError("Batches of this run are still in progress. Continue with `batches next`, "
+                          "or pass --replace to discard them.")
+    apps = {a["name"]: a for a in ws.config().get("apps", [])}
+    size = max(1, args.size)
+
+    by_surface: Dict[str, List[Dict[str, Any]]] = {}
+    for item in plan["queue"]:
+        by_surface.setdefault(item["surface"], []).append(item)
+
+    batches: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    regular: List[str] = []
+
+    def add(batch: Dict[str, Any]) -> None:
+        batches[batch["id"]] = batch
+        order.append(batch["id"])
+
+    # Bin-pack whole surfaces per app; a surface larger than `size` gets its own batch.
+    groups: Dict[str, List[List[str]]] = {}
+    for app in sorted({i["app"] for i in plan["queue"]}):
+        current: List[str] = []
+        count = 0
+        for sid in sorted(s for s, items in by_surface.items() if items[0]["app"] == app):
+            n = len(by_surface[sid])
+            if current and count + n > size:
+                groups.setdefault(app, []).append(current)
+                current, count = [], 0
+            current.append(sid)
+            count += n
+        if current:
+            groups.setdefault(app, []).append(current)
+
+    tests: Dict[str, str] = {}
+    for item in plan["queue"]:
+        if item["action"] == "rerun" and item.get("test_file"):
+            tests[item_key(item)] = item["test_file"]
+
+    n = 0
+    for app, surface_groups in groups.items():
+        app_items = [i for sids in surface_groups for s in sids for i in by_surface[s]]
+        harness_id = None
+        if any(in_author(i) for i in app_items):
+            harness_id = f"h-{app}"
+            add({"id": harness_id, "kind": "harness", "app": app,
+                 "app_kind": apps.get(app, {}).get("kind"), "surfaces": [], "items": [],
+                 "stages": {"harness": new_stage()}, "after": {}})
+        for sids in surface_groups:
+            n += 1
+            items = [i for s in sids for i in by_surface[s]]
+            stages = {st: new_stage() for st, pred in (
+                ("static", in_static), ("author", in_author),
+                ("execute", lambda i: in_execute(i) and not is_exclusive(i))) if any(pred(i) for i in items)}
+            if not stages:
+                continue
+            bid = f"b{n:03d}"
+            regular.append(bid)
+            add({"id": bid, "kind": "surfaces", "app": app, "app_kind": apps.get(app, {}).get("kind"),
+                 "surfaces": sids, "items": items, "stages": stages,
+                 "after": {"author": [harness_id]} if harness_id and "author" in stages else {}})
+
+    previous_x: Optional[str] = None
+    for app in groups:
+        items = [i for i in plan["queue"] if i["app"] == app and in_execute(i) and is_exclusive(i)]
+        if not items:
+            continue
+        xid = f"x-{app}"
+        after = [b for b in order if not b.startswith("x-")] + ([previous_x] if previous_x else [])
+        add({"id": xid, "kind": "exclusive", "app": app, "app_kind": apps.get(app, {}).get("kind"),
+             "surfaces": sorted({i["surface"] for i in items}), "items": items,
+             "stages": {"execute": new_stage()}, "after": {"execute": after}})
+        previous_x = xid
+
+    data = {
+        "run": run_id, "generation": (old or {}).get("generation", 0) + 1,
+        "created_at": now_iso(), "plan_created_at": plan["created_at"],
+        "ledger_seq": ws.ledger().get("seq", 0), "batch_size": size,
+        "tests": tests, "skipped": {}, "order": order, "batches": batches,
+    }
+    write_json(batches_path(ws, run_id), data)
+    return {"run": run_id, "generation": data["generation"], "batches": len(order),
+            "regular": len(regular), "harness": sum(1 for b in order if b.startswith("h-")),
+            "exclusive": sum(1 for b in order if b.startswith("x-")),
+            "work_items": len(plan["queue"]), "limits": batch_limits(ws.config()),
+            "batches_file": str(batches_path(ws, run_id))}
+
+
+def batch_stage_order(batch: Dict[str, Any]) -> List[str]:
+    return [s for s in STAGES if s in batch["stages"]]
+
+
+def current_stage(batch: Dict[str, Any]) -> Optional[str]:
+    for st in batch_stage_order(batch):
+        if batch["stages"][st]["status"] not in TERMINAL:
+            return st
+    return None
+
+
+def batch_finished(batch: Dict[str, Any]) -> bool:
+    return current_stage(batch) is None
+
+
+def batches_complete(data: Dict[str, Any]) -> bool:
+    return all(batch_finished(b) for b in data["batches"].values())
+
+
+def deps_met(data: Dict[str, Any], batch: Dict[str, Any], stage: str) -> bool:
+    return all(batch_finished(data["batches"][d]) for d in batch.get("after", {}).get(stage, []))
+
+
+def unrecorded(ws: Workspace, data: Dict[str, Any], keys: List[str]) -> List[str]:
+    """Keys without a result stored after this batch generation was created
+    for the surface as it is now."""
+    cells = ws.ledger().get("cells", {})
+    surfaces = ws.inventory().get("surfaces", {})
+    out = []
+    for key in keys:
+        cell = cells.get(key)
+        surface = surfaces.get(key.split("::", 1)[0], {})
+        if not cell or cell.get("seq", 0) <= data["ledger_seq"] or cell.get("surface_hash") != surface.get("hash"):
+            out.append(key)
+    return out
+
+
+def execute_items(data: Dict[str, Any], batch: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Cells a runner must execute: excludes cells the author recorded as not
+    applicable or blocked, and cells whose test was never written (their
+    author stage failed; coverage reports them as gaps)."""
+    exclusive_batch = batch["kind"] == "exclusive"
+    out = []
+    for item in batch["items"]:
+        if not in_execute(item) or is_exclusive(item) != exclusive_batch:
+            continue
+        key = item_key(item)
+        if key in data["skipped"] or key not in data["tests"]:
+            continue
+        out.append({**item, "test_file": data["tests"][key]})
+    return out
+
+
+def write_assignment(ws: Workspace, run_id: str, data: Dict[str, Any], batch: Dict[str, Any],
+                     stage: str, limits: Dict[str, Any]) -> Path:
+    base = ws.run_dir(run_id)
+    rel = lambda p: os.path.relpath(p, ws.root)  # noqa: E731
+    bid = batch["id"]
+    doc: Dict[str, Any] = {"run": run_id, "batch": bid, "stage": stage, "app": batch["app"],
+                           "app_kind": batch["app_kind"], "surfaces": batch["surfaces"]}
+    if stage == "harness":
+        doc["instructions"] = (f"Create or update the shared harness in .seclab/tests/{batch['app']}/ "
+                               "only. Do not write surface tests.")
+    elif stage == "static":
+        doc["items"] = [i for i in batch["items"] if in_static(i)]
+        doc["static_notes_dir"] = rel(base / "static-notes")
+        doc["results_file"] = rel(base / "batches" / f"{bid}.static-results.json")
+    elif stage == "author":
+        doc["items"] = [i for i in batch["items"] if in_author(i)]
+        doc["static_notes_dir"] = rel(base / "static-notes")
+        doc["output_file"] = rel(base / "batches" / f"{bid}.authored.json")
+    else:
+        doc["items"] = execute_items(data, batch)
+        doc["max_requests_per_second"] = (limits["rps_exclusive"] if batch["kind"] == "exclusive"
+                                          else limits["rps_per_runner"])
+        doc["junit_dir"] = rel(ws.dir / "evidence" / run_id / bid)
+        doc["results_file"] = rel(base / "batches" / f"{bid}.results.json")
+    path = base / "batches" / f"{bid}.{stage}.json"
+    write_json(path, doc)
+    return path
+
+
+def batches_next(ws: Workspace, run_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    limits = batch_limits(ws.config())
+    running = [(b, b["stages"][st]) for b in data["batches"].values()
+               for st in b["stages"] if b["stages"][st]["status"] == "running"]
+    running_exec = [b for b, _ in running if b["stages"].get("execute", {}).get("status") == "running"]
+    free = limits["max_parallel_agents"] - len(running)
+    exec_free = limits["execute_slots"] - len(running_exec)
+    mobile_free = limits["mobile_execute_slots"] - sum(1 for b in running_exec if b["app_kind"] == "mobile")
+    exclusive_running = any(b["kind"] == "exclusive" for b in running_exec)
+
+    claimed: List[Dict[str, Any]] = []
+    progressed = True
+    while progressed:
+        # Auto-completing an empty execute stage can unblock other batches,
+        # so scan again until a pass changes nothing.
+        progressed = False
+        candidates = []
+        for pos, bid in enumerate(data["order"]):
+            batch = data["batches"][bid]
+            st = current_stage(batch)
+            if st is None or batch["stages"][st]["status"] == "running" or not deps_met(data, batch, st):
+                continue
+            candidates.append((STAGE_PRIORITY[st], pos, batch, st))
+        candidates.sort(key=lambda c: (c[0], c[1]))
+
+        for _, _, batch, st in candidates:
+            if st == "execute" and not execute_items(data, batch):
+                # Every cell was recorded by the author (not_applicable/blocked)
+                # or lost its test; nothing to run, so no agent is needed.
+                batch["stages"][st].update(status="done", at=now_iso(), note="nothing to execute")
+                progressed = True
+                continue
+            if free <= 0:
+                break
+            if st == "execute":
+                if exclusive_running or exec_free <= 0:
+                    continue
+                if batch["kind"] == "exclusive":
+                    if running_exec or claimed_exec(claimed):
+                        continue
+                    exclusive_running = True
+                if batch["app_kind"] == "mobile":
+                    if mobile_free <= 0:
+                        continue
+                    mobile_free -= 1
+                exec_free -= 1
+            batch["stages"][st].update(status="running", at=now_iso())
+            path = write_assignment(ws, run_id, data, batch, st, limits)
+            claimed.append({"batch": batch["id"], "stage": st, "agent": STAGE_AGENT[st], "app": batch["app"],
+                            "assignment": os.path.relpath(path, ws.root),
+                            "attempt": batch["stages"][st]["attempts"] + 1})
+            free -= 1
+    write_json(batches_path(ws, run_id), data)
+    status = batches_status(ws, data)
+    return {"claimed": claimed, "running": status["running"], "waiting": status["waiting"],
+            "complete": status["complete"], "limits": limits}
+
+
+def claimed_exec(claimed: List[Dict[str, Any]]) -> bool:
+    return any(c["stage"] == "execute" for c in claimed)
+
+
+def batches_done(ws: Workspace, run_id: str, data: Dict[str, Any], batch: Dict[str, Any],
+                 args: argparse.Namespace) -> Dict[str, Any]:
+    st = args.stage
+    problems: List[str] = []
+    recorded = 0
+    if st == "harness":
+        if not list((ws.dir / "tests" / batch["app"]).glob("seclab_harness.*")):
+            problems.append(f".seclab/tests/{batch['app']}/seclab_harness.* does not exist")
+    elif st == "static":
+        keys = [item_key(i) for i in batch["items"] if i["method"] == "static"]
+        problems += [f"no static result recorded for {k}" for k in unrecorded(ws, data, keys)]
+    elif st == "author":
+        path = Path(args.file) if args.file else ws.run_dir(run_id) / "batches" / f"{batch['id']}.authored.json"
+        out = read_json(path)
+        if not isinstance(out, dict):
+            raise SeclabError(f"Author output {path} is missing or not a JSON object")
+        expected = {item_key(i) for i in batch["items"] if in_author(i)}
+        tests: Dict[str, str] = {}
+        skipped: List[Dict[str, Any]] = []
+        for a in out.get("authored", []):
+            k = cell_key(a.get("surface", ""), a.get("check", ""))
+            if k not in expected:
+                problems.append(f"authored {k} is not assigned to {batch['id']}")
+            elif not a.get("test_file"):
+                problems.append(f"authored {k} has no test_file")
+            else:
+                tests[k] = a["test_file"]
+        for status in ("not_applicable", "blocked"):
+            for a in out.get(status, []):
+                k = cell_key(a.get("surface", ""), a.get("check", ""))
+                if k not in expected:
+                    problems.append(f"{status} {k} is not assigned to {batch['id']}")
+                else:
+                    skipped.append({"surface": a["surface"], "check": a["check"],
+                                    "status": status, "reason": a.get("reason")})
+        missing = sorted(expected - set(tests) - {cell_key(s["surface"], s["check"]) for s in skipped})
+        problems += [f"no test, not_applicable or blocked entry for {k}" for k in missing]
+        if not problems and skipped:
+            recorded, rejected = apply_records(ws, run_id, skipped)
+            problems += [f"{r['record']['surface']}::{r['record']['check']}: {r['error']}" for r in rejected]
+        if not problems:
+            data["tests"].update(tests)
+            for s in skipped:
+                data["skipped"][cell_key(s["surface"], s["check"])] = s["status"]
+    else:
+        keys = [item_key(i) for i in execute_items(data, batch)]
+        problems += [f"no result recorded for {k}" for k in unrecorded(ws, data, keys)]
+
+    if problems:
+        return {"batch": batch["id"], "stage": st, "accepted": False, "problems": problems[:100],
+                "problem_count": len(problems), "exit": 2}
+    batch["stages"][st].update(status="done", at=now_iso(), note=args.note)
+    write_json(batches_path(ws, run_id), data)
+    return {"batch": batch["id"], "stage": st, "accepted": True, "recorded": recorded,
+            "next_stage": current_stage(batch), "complete": batches_complete(data)}
+
+
+def batches_release(ws: Workspace, run_id: str, data: Dict[str, Any], batch: Dict[str, Any],
+                    args: argparse.Namespace) -> Dict[str, Any]:
+    """Hand a claimed stage back after its agent failed. After MAX_ATTEMPTS the
+    stage and every later stage of the batch fail, so the scan can finish;
+    their cells stay as coverage gaps."""
+    stage = batch["stages"][args.stage]
+    stage["attempts"] += 1
+    stage["note"] = args.note
+    stage["at"] = now_iso()
+    if stage["attempts"] >= MAX_ATTEMPTS:
+        stages = batch_stage_order(batch)
+        for later in stages[stages.index(args.stage):]:
+            batch["stages"][later].update(status="failed", note=args.note if later == args.stage
+                                          else f"skipped: {args.stage} failed")
+    else:
+        stage["status"] = "pending"
+    write_json(batches_path(ws, run_id), data)
+    return {"batch": batch["id"], "stage": args.stage, "status": stage["status"],
+            "attempts": stage["attempts"], "complete": batches_complete(data)}
+
+
+def release_interrupted(ws: Workspace, run_id: str) -> int:
+    data = read_json(batches_path(ws, run_id))
+    if not data:
+        return 0
+    released = 0
+    for batch in data["batches"].values():
+        for stage in batch["stages"].values():
+            if stage["status"] == "running":
+                stage.update(status="pending", note="released on resume")
+                released += 1
+    if released:
+        write_json(batches_path(ws, run_id), data)
+    return released
+
+
+def batches_status(ws: Workspace, data: Dict[str, Any]) -> Dict[str, Any]:
+    counts: Dict[str, int] = {}
+    running, waiting, failed = [], [], []
+    for bid in data["order"]:
+        batch = data["batches"][bid]
+        for st in batch_stage_order(batch):
+            s = batch["stages"][st]
+            counts[f"{st}:{s['status']}"] = counts.get(f"{st}:{s['status']}", 0) + 1
+            if s["status"] == "running":
+                running.append({"batch": bid, "stage": st, "since": s["at"]})
+            elif s["status"] == "failed":
+                failed.append({"batch": bid, "stage": st, "note": s["note"]})
+        st = current_stage(batch)
+        if st and batch["stages"][st]["status"] == "pending" and not deps_met(data, batch, st):
+            waiting.append({"batch": bid, "stage": st, "after": batch["after"][st]})
+    return {"generation": data["generation"], "batches": len(data["order"]), "stages": counts,
+            "running": running, "waiting": len(waiting), "failed": failed,
+            "complete": batches_complete(data)}
 
 
 # --------------------------------------------------------------------- findings
@@ -978,7 +1512,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run")
 
     i = sub.add_parser("inventory")
-    i.add_argument("--file", required=True)
+    i.add_argument("--file", required=True, action="append",
+                   help="surface list; repeat for one file per app/mapper")
     i.add_argument("--run")
 
     pl = sub.add_parser("plan")
@@ -997,6 +1532,16 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--evidence")
     rc.add_argument("--severity")
     rc.add_argument("--summary")
+
+    b = sub.add_parser("batches")
+    b.add_argument("action", choices=["create", "next", "done", "release", "status"])
+    b.add_argument("--run")
+    b.add_argument("--size", type=int, default=12, help="target cells per batch (create)")
+    b.add_argument("--replace", action="store_true", help="discard unfinished batches (create)")
+    b.add_argument("--batch")
+    b.add_argument("--stage", choices=STAGES)
+    b.add_argument("--file", help="author output JSON (done --stage author)")
+    b.add_argument("--note")
 
     c = sub.add_parser("coverage")
     c.add_argument("--require", type=float)
@@ -1018,16 +1563,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 HANDLERS = {
     "init": cmd_init, "guard": cmd_guard, "run": cmd_run, "snapshot": cmd_snapshot,
-    "inventory": cmd_inventory, "plan": cmd_plan, "record": cmd_record,
+    "inventory": cmd_inventory, "plan": cmd_plan, "record": cmd_record, "batches": cmd_batches,
     "coverage": cmd_coverage, "findings": cmd_findings, "report": cmd_report, "status": cmd_status,
 }
+
+
+READ_ONLY = {"guard", "coverage", "status"}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(Path(args.root))
     try:
-        result = HANDLERS[args.cmd](ws, args)
+        if args.cmd in READ_ONLY or (args.cmd != "init" and not ws.dir.exists()):
+            result = HANDLERS[args.cmd](ws, args)
+        else:
+            with workspace_lock(ws.lock_path):
+                result = HANDLERS[args.cmd](ws, args)
     except SeclabError as exc:
         print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
         return 1

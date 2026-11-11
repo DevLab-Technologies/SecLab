@@ -3,12 +3,14 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "seclab.py"
+sys.path.insert(0, str(SCRIPT.parent))
 import seclab  # noqa: E402
 
 
@@ -20,7 +22,7 @@ def call(root, *argv):
     return code, json.loads(text)
 
 
-class Lifecycle(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.side = Path(tempfile.mkdtemp())  # scratch files outside the scanned tree
@@ -74,6 +76,8 @@ class Lifecycle(unittest.TestCase):
             call(self.root, "run", "phase", "--phase", ph, "--status", "done")
         return call(self.root, "run", "finish")
 
+
+class Lifecycle(Base):
     def test_guard_requires_authorization_and_allowed_host(self):
         call(self.root, "init")
         code, out = call(self.root, "guard")
@@ -198,6 +202,181 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(seclab.host_allowed("::1", ["::1"]))
         self.assertFalse(seclab.host_allowed("evil-test", ["*.test"]))
         self.assertFalse(seclab.host_allowed("localhost.evil.com", ["localhost"]))
+
+
+class Parallel(Base):
+    """Batch scheduling and concurrent writers."""
+
+    SURFACES = Base.SURFACES + [
+        {"id": "api:POST /login", "kind": "api_endpoint", "app": "api", "name": "login",
+         "source_files": ["backend/users.py"], "tags": ["auth-flow", "accepts-body", "accepts-input"]},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.configure()
+        call(self.root, "run", "start")
+        call(self.root, "snapshot")
+        call(self.root, "inventory", "--file", self.write_inventory(self.SURFACES))
+        call(self.root, "plan")
+
+    def batches(self):
+        return json.loads((self.root / ".seclab" / "runs" / self.run_id() / "batches.json").read_text())
+
+    def run_id(self):
+        return json.loads((self.root / ".seclab" / "state.json").read_text())["active_run"]
+
+    def assignment(self, claim):
+        return json.loads((self.root / claim["assignment"]).read_text())
+
+    def complete(self, claim, author_na=False):
+        """Do what the agent for this claim would do, then report it done."""
+        a = self.assignment(claim)
+        bid, stage = claim["batch"], claim["stage"]
+        if stage == "harness":
+            d = self.root / ".seclab" / "tests" / a["app"]
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "seclab_harness.py").write_text("")
+            return call(self.root, "batches", "done", "--batch", bid, "--stage", stage)
+        if stage == "author":
+            if author_na:
+                out = {"not_applicable": [{"surface": i["surface"], "check": i["check"],
+                                           "reason": "no such control on this surface"} for i in a["items"]]}
+            else:
+                out = {"authored": [{"surface": i["surface"], "check": i["check"],
+                                     "test_file": f"t.py::{i['check']}"} for i in a["items"]]}
+            (self.root / a["output_file"]).write_text(json.dumps(out))
+            return call(self.root, "batches", "done", "--batch", bid, "--stage", stage)
+        items = [i for i in a["items"] if stage == "execute" or i["method"] == "static"]
+        res = [{"surface": i["surface"], "check": i["check"], "status": "pass",
+                "evidence" if stage == "static" else "test_file": "x"} for i in items]
+        p = self.side / f"{bid}-{stage}.json"
+        p.write_text(json.dumps(res))
+        if res:
+            self.assertEqual(call(self.root, "record", "--file", str(p))[0], 0)
+        return call(self.root, "batches", "done", "--batch", bid, "--stage", stage)
+
+    def test_batches_cover_plan_without_splitting_surfaces(self):
+        _, out = call(self.root, "batches", "create", "--size", "5")
+        self.assertGreater(out["regular"], 1)
+        data = self.batches()
+        owner = {}
+        for b in data["batches"].values():
+            if b["kind"] == "surfaces":
+                for sid in b["surfaces"]:
+                    self.assertNotIn(sid, owner, "a surface must belong to exactly one batch")
+                    owner[sid] = b["id"]
+        plan = json.loads((self.root / ".seclab" / "runs" / self.run_id() / "plan.json").read_text())
+        in_batches = {(i["surface"], i["check"]) for b in data["batches"].values()
+                      if b["kind"] == "surfaces" for i in b["items"]}
+        self.assertEqual(in_batches, {(i["surface"], i["check"]) for i in plan["queue"]})
+        x = data["batches"]["x-api"]
+        self.assertEqual({i["check"] for i in x["items"]}, {"AUTHN-03", "SESS-02", "RATE-01"})
+        # A second create while work is pending is refused.
+        self.assertEqual(call(self.root, "batches", "create")[0], 1)
+
+    def drain(self, author_na=False):
+        _, nxt = call(self.root, "batches", "next")
+        rounds = 0
+        while not nxt["complete"]:
+            rounds += 1
+            self.assertLess(rounds, 50)
+            self.assertTrue(nxt["claimed"] or nxt["running"], "scheduler stalled with nothing running")
+            for claim in nxt["claimed"]:
+                code, done = self.complete(claim, author_na)
+                self.assertEqual(code, 0, done)
+            _, nxt = call(self.root, "batches", "next")
+
+    def test_empty_execute_stages_do_not_stall(self):
+        call(self.root, "batches", "create", "--size", "4")
+        self.drain(author_na=True)
+        notes = [s["note"] for b in self.batches()["batches"].values()
+                 for st, s in b["stages"].items() if st == "execute"]
+        self.assertIn("nothing to execute", notes)
+        self.assertEqual(call(self.root, "coverage", "--require", "100")[0], 0)
+
+    def test_scheduler_respects_limits_and_reaches_full_coverage(self):
+        call(self.root, "batches", "create", "--size", "4")
+        _, nxt = call(self.root, "batches", "next")
+        stages = [c["stage"] for c in nxt["claimed"]]
+        self.assertIn("harness", stages)
+        self.assertNotIn("author", stages, "authors wait for the harness")
+        self.assertLessEqual(len(nxt["claimed"]), 4)
+        seen_exclusive_with_others = False
+        rounds = 0
+        while not nxt["complete"]:
+            rounds += 1
+            self.assertLess(rounds, 50)
+            self.assertTrue(nxt["claimed"] or nxt["running"], "scheduler stalled with nothing running")
+            data = self.batches()
+            running = [(b["id"], st) for b in data["batches"].values()
+                       for st, s in b["stages"].items() if s["status"] == "running"]
+            execs = [r for r in running if r[1] == "execute"]
+            self.assertLessEqual(len(running), 4)
+            self.assertLessEqual(len(execs), 4)
+            if any(r[0].startswith("x-") for r in execs) and len(execs) > 1:
+                seen_exclusive_with_others = True
+            for claim in nxt["claimed"]:
+                code, done = self.complete(claim)
+                self.assertEqual(code, 0, done)
+            _, nxt = call(self.root, "batches", "next")
+        self.assertFalse(seen_exclusive_with_others)
+        code, cov = call(self.root, "coverage", "--require", "100")
+        self.assertEqual(code, 0, cov)
+
+    def test_done_is_verified_against_the_ledger(self):
+        call(self.root, "batches", "create", "--size", "100")
+        _, nxt = call(self.root, "batches", "next")
+        static = next(c for c in nxt["claimed"] if c["stage"] == "static")
+        code, out = call(self.root, "batches", "done", "--batch", static["batch"], "--stage", "static")
+        self.assertEqual(code, 2)
+        self.assertFalse(out["accepted"])
+        self.complete(next(c for c in nxt["claimed"] if c["stage"] == "harness"))
+        self.complete(static)
+        _, nxt = call(self.root, "batches", "next")
+        author = next(c for c in nxt["claimed"] if c["stage"] == "author")
+        items = self.assignment(author)["items"]
+        partial = {"authored": [{"surface": items[0]["surface"], "check": items[0]["check"], "test_file": "t.py::a"}],
+                   "not_applicable": [{"surface": items[1]["surface"], "check": items[1]["check"],
+                                       "reason": "endpoint has no request body"}]}
+        p = self.side / "partial.json"
+        p.write_text(json.dumps(partial))
+        code, out = call(self.root, "batches", "done", "--batch", author["batch"], "--stage", "author", "--file", str(p))
+        self.assertEqual(code, 2)
+        self.assertEqual(out["problem_count"], len(items) - 2)
+
+    def test_resume_and_release(self):
+        call(self.root, "batches", "create")
+        _, nxt = call(self.root, "batches", "next")
+        self.assertTrue(nxt["claimed"])
+        _, again = call(self.root, "run", "start")
+        self.assertEqual(again["released_batches"], len(nxt["claimed"]))
+        _, nxt = call(self.root, "batches", "next")
+        claim = next(c for c in nxt["claimed"] if c["stage"] == "static")
+        for attempt in range(1, 4):
+            _, rel = call(self.root, "batches", "release", "--batch", claim["batch"],
+                          "--stage", "static", "--note", "agent crashed")
+            self.assertEqual(rel["attempts"], attempt)
+            if attempt < 3:
+                _, nxt = call(self.root, "batches", "next")
+        self.assertEqual(rel["status"], "failed")
+        stages = self.batches()["batches"][claim["batch"]]["stages"]
+        self.assertTrue(all(s["status"] == "failed" for s in stages.values()))
+
+    def test_concurrent_records_are_not_lost(self):
+        _, plan = call(self.root, "plan")
+        queue = json.loads(Path(plan["plan_file"]).read_text())["queue"]
+        procs = []
+        for n, item in enumerate(queue):
+            p = self.side / f"r{n}.json"
+            p.write_text(json.dumps([{"surface": item["surface"], "check": item["check"],
+                                      "status": "pass", "test_file": "t.py::x"}]))
+            procs.append(subprocess.Popen([sys.executable, str(SCRIPT), "--root", str(self.root),
+                                           "record", "--file", str(p)], stdout=subprocess.DEVNULL))
+        self.assertTrue(all(pr.wait() == 0 for pr in procs))
+        ledger = json.loads((self.root / ".seclab" / "ledger.json").read_text())
+        self.assertEqual(len(ledger["cells"]), len(queue))
+        self.assertEqual(sorted(c["seq"] for c in ledger["cells"].values()), list(range(1, len(queue) + 1)))
 
 
 if __name__ == "__main__":
