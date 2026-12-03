@@ -10,6 +10,7 @@ script owns everything that must be exact and repeatable:
   run         start / resume / checkpoint / finish a scan run
   snapshot    hash the source tree and diff it against the last completed scan
   inventory   validate and merge the surface inventory, mark changed surfaces
+  sast        run the bundled semgrep rules offline and route hits to cells
   plan        build the work queue that brings coverage to 100%
   record      append test results to the ledger
   batches     split the plan into parallel work batches and schedule them
@@ -31,6 +32,8 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +44,8 @@ from urllib.parse import urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 CATALOG_PATH = PLUGIN_ROOT / "catalog" / "checks.json"
+SAST_MAP_PATH = PLUGIN_ROOT / "catalog" / "sast-map.json"
+SEMSEC_DIR = PLUGIN_ROOT / "rules" / "semsec"
 WS_NAME = ".seclab"
 
 PHASES = ["snapshot", "inventory", "static", "author", "execute", "findings", "report"]
@@ -172,6 +177,8 @@ class Workspace:
     @property
     def ledger_path(self) -> Path: return self.dir / "ledger.json"
     @property
+    def sast_path(self) -> Path: return self.dir / "sast.json"
+    @property
     def findings_path(self) -> Path: return self.dir / "findings.json"
     @property
     def runs_dir(self) -> Path: return self.dir / "runs"
@@ -254,6 +261,7 @@ CONFIG_TEMPLATE: Dict[str, Any] = {
         "allow_state_changes": False,
         "avoid_paths": ["/logout"],
         "ignore_globs": [],
+        "semgrep_configs": [],
         "notes": ""
     }
 }
@@ -630,6 +638,248 @@ def cmd_inventory(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
             "diff_file": str(ws.run_dir(run_id) / "inventory-diff.json")}
 
 
+# ------------------------------------------------------------------------ sast
+
+SAST_CHUNK = 400          # files per semgrep invocation (keeps argv well under ARG_MAX)
+SAST_TIMEOUT = 1800       # seconds per invocation
+TRIAGE_VERDICTS = {"confirmed", "dismissed"}
+
+
+def sast_rule_files(cfg: Dict[str, Any], root: Path) -> List[Path]:
+    """Bundled semsec rules plus local rule files/dirs from rules.semgrep_configs.
+    Only local paths are accepted, so a scan never pulls rules from a registry."""
+    files = sorted(SEMSEC_DIR.glob("*.yaml"))
+    for entry in cfg.get("rules", {}).get("semgrep_configs", []) or []:
+        path = (root / entry).resolve()
+        if not path.exists():
+            raise SeclabError(f"rules.semgrep_configs: {entry!r} is not a local file or directory")
+        files.extend(sorted(path.rglob("*.y*ml")) if path.is_dir() else [path])
+    return files
+
+
+def rules_digest(files: List[Path]) -> str:
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def find_semgrep(cfg: Dict[str, Any]) -> Optional[str]:
+    configured = os.environ.get("SECLAB_SEMGREP") or cfg.get("rules", {}).get("semgrep_bin")
+    if configured:
+        return configured if Path(configured).exists() else shutil.which(configured)
+    return shutil.which("semgrep")
+
+
+def app_files(cfg: Dict[str, Any], manifest: Dict[str, str]) -> List[str]:
+    prefixes = [(a.get("path") or "").rstrip("/") for a in cfg.get("apps", [])]
+    if any(not p or p == "." for p in prefixes):
+        return sorted(manifest)
+    return sorted(f for f in manifest if any(f == p or f.startswith(p + "/") for p in prefixes))
+
+
+def hit_id(rule: str, path: str, line: int) -> str:
+    return sha256_bytes(f"{rule}|{path}|{line}".encode())[:12]
+
+
+def redact(message: str, matched: str) -> str:
+    """Rule messages can interpolate metavariables; strip any long token of
+    the matched source from the message so a secret cannot leak through it."""
+    for token in sorted(set(re.findall(r"[^\s'\"=:,;()\[\]{}<>]{8,}", matched)), key=len, reverse=True):
+        message = message.replace(token, "[redacted]")
+    return message
+
+
+def parse_semgrep(output: str, scanned: set) -> Any:
+    """Keep rule, location and metadata only. The matched source text
+    (`extra.lines`) is dropped so secrets never reach the workspace."""
+    data = json.loads(output or "{}")
+    hits = []
+    for r in data.get("results", []):
+        path = os.path.normpath(r.get("path", "")).replace(os.sep, "/")
+        if path not in scanned:
+            continue
+        extra = r.get("extra", {})
+        meta = extra.get("metadata", {}) or {}
+        cwe = meta.get("cwe") or []
+        cwe = [cwe] if isinstance(cwe, str) else cwe
+        rule = r.get("check_id", "").rsplit(".", 1)[-1]
+        line = int(r.get("start", {}).get("line", 0))
+        hits.append({
+            "id": hit_id(rule, path, line), "rule": rule, "file": path, "line": line,
+            "end_line": int(r.get("end", {}).get("line", line)),
+            "severity": extra.get("severity"), "confidence": meta.get("confidence"),
+            "cwe": sorted({str(c).split(":")[0].strip() for c in cwe if c}),
+            "message": redact(" ".join((extra.get("message") or "").split()), extra.get("lines") or "")[:400],
+        })
+    errors = [" ".join(str(e.get("message", e)).split())[:300] for e in data.get("errors", [])]
+    return hits, errors
+
+
+def run_semgrep(binary: str, rule_files: List[Path], targets: List[str], root: Path) -> Any:
+    hits: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    base = [binary, "scan", "--metrics=off", "--disable-version-check", "--json", "--quiet",
+            "--timeout", "30"]
+    for f in rule_files:
+        base += ["--config", str(f)]
+    scanned = set(targets)
+    for i in range(0, len(targets), SAST_CHUNK):
+        chunk = targets[i:i + SAST_CHUNK]
+        try:
+            proc = subprocess.run(base + ["--"] + chunk, cwd=str(root), capture_output=True,
+                                  text=True, timeout=SAST_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SeclabError(f"semgrep failed to run: {exc}")
+        try:
+            h, e = parse_semgrep(proc.stdout, scanned)
+        except json.JSONDecodeError:
+            raise SeclabError(f"semgrep exited {proc.returncode} without JSON output: "
+                              f"{(proc.stderr or '').strip()[-500:]}")
+        hits.extend(h)
+        errors.extend(e)
+    return hits, errors
+
+
+def semgrep_version(binary: str) -> Optional[str]:
+    try:
+        return subprocess.run([binary, "--version", "--disable-version-check"], capture_output=True,
+                              text=True, timeout=60).stdout.strip() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def cmd_sast(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
+    """Runs outside the workspace lock (semgrep can take minutes) and takes the
+    lock only to write the result."""
+    ws.require()
+    run_id = active_run_id(ws, args.run)
+    snap = read_json(ws.run_dir(run_id) / "snapshot.json")
+    if not snap:
+        raise SeclabError("Run `snapshot` before `sast`.")
+    cfg = ws.config()
+    manifest = snap["manifest_after"]
+    rule_files = sast_rule_files(cfg, ws.root)
+    digest = rules_digest(rule_files)
+    source = read_json(SEMSEC_DIR / "SOURCE.json", {}) or {}
+    prev = read_json(ws.sast_path, {}) or {}
+    targets_all = app_files(cfg, manifest)
+    files = {f: manifest[f] for f in targets_all}
+
+    if prev.get("run") == run_id and prev.get("status") == "ok" and prev.get("files") == files \
+            and prev.get("rules_digest") == digest and not args.force:
+        return {"run": run_id, "status": "ok", "reused": True, "hits": len(prev.get("hits", [])),
+                "sast_file": str(ws.sast_path)}
+
+    binary = find_semgrep(cfg)
+    doc: Dict[str, Any] = {
+        "run": run_id, "at": now_iso(), "tool": "semgrep",
+        "rules": {"semsec_commit": source.get("commit"), "files": len(rule_files)},
+        "rules_digest": digest,
+    }
+    if not binary:
+        doc.update(status="unavailable", reason="semgrep is not installed (pip install semgrep), "
+                   "or set rules.semgrep_bin", hits=[], files={}, errors=[])
+    else:
+        incremental = (prev.get("status") == "ok" and prev.get("rules_digest") == digest and not args.force)
+        old_files = prev.get("files", {}) if incremental else {}
+        todo = [f for f in targets_all if old_files.get(f) != files[f]]
+        kept = [h for h in prev.get("hits", []) if incremental and h["file"] in files
+                and old_files.get(h["file"]) == files[h["file"]]]
+        new_hits, errors = run_semgrep(binary, rule_files, todo, ws.root) if todo else ([], [])
+        hits = sorted({h["id"]: h for h in kept + new_hits}.values(),
+                      key=lambda h: (h["file"], h["line"], h["rule"]))
+        doc.update(status="ok", version=semgrep_version(binary), scanned=len(todo),
+                   carried_forward=len(kept), files=files, hits=hits, errors=errors)
+
+    with workspace_lock(ws.lock_path):
+        write_json(ws.sast_path, doc)
+        write_json(ws.run_dir(run_id) / "sast.json", {k: v for k, v in doc.items() if k != "files"})
+    surfaces = active_surfaces(ws)
+    routes, unrouted = route_hits(doc.get("hits", []), surfaces, catalog_with_extras(ws))
+    by_check: Dict[str, int] = {}
+    for key, hs in routes.items():
+        check = key.split("::", 1)[1]
+        by_check[check] = by_check.get(check, 0) + len(hs)
+    out = {"run": run_id, "status": doc["status"], "hits": len(doc.get("hits", [])),
+           "routed_by_check": dict(sorted(by_check.items())), "unrouted": len(unrouted),
+           "sast_file": str(ws.sast_path)}
+    for k in ("reason", "scanned", "carried_forward", "version"):
+        if k in doc:
+            out[k] = doc[k]
+    if doc.get("errors"):
+        out["errors"] = doc["errors"][:10]
+    return out
+
+
+def active_surfaces(ws: Workspace) -> Dict[str, Any]:
+    return {k: v for k, v in ws.inventory().get("surfaces", {}).items() if v.get("status") == "active"}
+
+
+def load_sast_map() -> Dict[str, Any]:
+    return read_json(SAST_MAP_PATH, {"fallback": "CODE-SAST", "rules": {}}) or {}
+
+
+def route_hits(hits: List[Dict[str, Any]], surfaces: Dict[str, Any], catalog: Dict[str, Any]) -> Any:
+    """Assign every hit to surface x check cells.
+
+    Candidates come from sast-map.json for the rule, else from the CWE ids of
+    the hit matched against each check's `cwe` list (catalog order). The hit
+    goes to every endpoint/screen surface listing the file for which a
+    candidate applies; if there is none, to the codebase surface of the app
+    owning the file, with the fallback check when no candidate applies there."""
+    smap = load_sast_map()
+    fallback = smap.get("fallback", "CODE-SAST")
+    by_cwe: Dict[str, List[str]] = {}
+    for c in catalog["checks"]:
+        for w in c.get("cwe", []):
+            by_cwe.setdefault(w, []).append(c["id"])
+    by_file: Dict[str, List[str]] = {}
+    for sid, s in surfaces.items():
+        for f in s.get("source_files", []):
+            by_file.setdefault(f, []).append(sid)
+    applicable = {sid: {c["id"] for c in applicable_checks(s, catalog)} for sid, s in surfaces.items()}
+
+    routes: Dict[str, List[Dict[str, Any]]] = {}
+    unrouted: List[Dict[str, Any]] = []
+    for hit in hits:
+        candidates = list(smap.get("rules", {}).get(hit["rule"]) or [])
+        if not candidates:
+            for w in hit.get("cwe", []):
+                candidates += [c for c in by_cwe.get(w, []) if c not in candidates]
+        owners = sorted(by_file.get(hit["file"], []))
+        targets = []
+        for sid in owners:
+            if surfaces[sid]["kind"] == "codebase":
+                continue
+            check = next((c for c in candidates if c in applicable[sid]), None)
+            if check:
+                targets.append((sid, check))
+        if not targets:
+            for sid in owners:
+                if surfaces[sid]["kind"] != "codebase":
+                    continue
+                check = next((c for c in candidates + [fallback] if c in applicable[sid]), None)
+                if check:
+                    targets.append((sid, check))
+        if not targets:
+            unrouted.append(hit)
+        for sid, check in targets:
+            routes.setdefault(cell_key(sid, check), []).append(hit)
+    return routes, unrouted
+
+
+def current_sast_routes(ws: Workspace, surfaces: Dict[str, Any], catalog: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    doc = read_json(ws.sast_path, {}) or {}
+    if doc.get("status") != "ok":
+        return {}
+    return route_hits(doc.get("hits", []), surfaces, catalog)[0]
+
+
+def hit_brief(h: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: h[k] for k in ("id", "rule", "file", "line", "end_line", "cwe", "confidence", "message") if k in h}
+
+
 # ------------------------------------------------------------------ plan/cover
 
 def applicable_checks(surface: Dict[str, Any], catalog: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -649,17 +899,22 @@ def cell_key(surface_id: str, check_id: str) -> str:
     return f"{surface_id}::{check_id}"
 
 
-def cell_state(cell: Optional[Dict[str, Any]], surface: Dict[str, Any], catalog_version: str) -> str:
+def cell_state(cell: Optional[Dict[str, Any]], surface: Dict[str, Any], catalog_version: str,
+               sast_hits: Optional[List[Dict[str, Any]]] = None) -> str:
     """Classify one coverage cell.
 
     current  - result exists for the surface as it is now
-    stale    - surface code changed (or catalog changed) since the result
+    stale    - surface code changed (or catalog changed) since the result, or
+               static analysis reports a hit for the cell that the result
+               did not take into account (for example after a rules update)
     missing  - never tested
     retry    - tested but blocked/error, must be attempted again
     """
     if cell is None:
         return "missing"
     if cell.get("surface_hash") != surface["hash"] or cell.get("catalog_version") != catalog_version:
+        return "stale"
+    if sast_hits and not {h["id"] for h in sast_hits} <= set(cell.get("sast_ids") or []):
         return "stale"
     if cell["status"] not in COVERED:
         return "retry"
@@ -668,8 +923,9 @@ def cell_state(cell: Optional[Dict[str, Any]], surface: Dict[str, Any], catalog_
 
 def compute_coverage(ws: Workspace) -> Dict[str, Any]:
     catalog = catalog_with_extras(ws)
-    surfaces = {k: v for k, v in ws.inventory().get("surfaces", {}).items() if v.get("status") == "active"}
+    surfaces = active_surfaces(ws)
     cells = ws.ledger().get("cells", {})
+    routes = current_sast_routes(ws, surfaces, catalog)
     total = covered = 0
     by_state: Dict[str, int] = {"current": 0, "stale": 0, "missing": 0, "retry": 0}
     by_status: Dict[str, int] = {s: 0 for s in STATUSES}
@@ -680,8 +936,9 @@ def compute_coverage(ws: Workspace) -> Dict[str, Any]:
         for check in applicable_checks(surface, catalog):
             total += 1
             ps["total"] += 1
-            cell = cells.get(cell_key(sid, check["id"]))
-            st = cell_state(cell, surface, catalog["version"])
+            key = cell_key(sid, check["id"])
+            cell = cells.get(key)
+            st = cell_state(cell, surface, catalog["version"], routes.get(key))
             by_state[st] += 1
             if st == "current":
                 covered += 1
@@ -699,13 +956,15 @@ def cmd_plan(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     ws.require()
     run_id = active_run_id(ws, args.run)
     catalog = catalog_with_extras(ws)
-    surfaces = {k: v for k, v in ws.inventory().get("surfaces", {}).items() if v.get("status") == "active"}
+    surfaces = active_surfaces(ws)
     cells = ws.ledger().get("cells", {})
+    routes = current_sast_routes(ws, surfaces, catalog)
     queue: List[Dict[str, Any]] = []
     for sid, surface in sorted(surfaces.items()):
         for check in applicable_checks(surface, catalog):
-            cell = cells.get(cell_key(sid, check["id"]))
-            st = cell_state(cell, surface, catalog["version"])
+            key = cell_key(sid, check["id"])
+            cell = cells.get(key)
+            st = cell_state(cell, surface, catalog["version"], routes.get(key))
             if st == "current" and not (args.recheck_failures and cell["status"] == "fail"):
                 continue
             if st == "current":
@@ -721,9 +980,11 @@ def cmd_plan(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
                 "state": st, "action": action,
                 "previous_status": cell["status"] if cell else None,
                 "test_file": cell.get("test_file") if cell else None,
+                "sast": [hit_brief(h) for h in routes.get(key, [])],
             })
     plan = {"run": run_id, "created_at": now_iso(), "catalog_version": catalog["version"],
-            "count": len(queue), "queue": queue}
+            "count": len(queue), "sast_status": (read_json(ws.sast_path, {}) or {}).get("status", "not_run"),
+            "queue": queue}
     write_json(ws.run_dir(run_id) / "plan.json", plan)
     summary: Dict[str, int] = {}
     for item in queue:
@@ -732,6 +993,7 @@ def cmd_plan(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     for item in queue:
         by_surface[item["surface"]] = by_surface.get(item["surface"], 0) + 1
     return {"run": run_id, "work_items": len(queue), "summary": summary,
+            "items_with_sast_hits": sum(1 for i in queue if i["sast"]), "sast_status": plan["sast_status"],
             "surfaces_with_work": len(by_surface), "plan_file": str(ws.run_dir(run_id) / "plan.json")}
 
 
@@ -761,11 +1023,13 @@ def apply_records(ws: Workspace, run_id: str, records: List[Dict[str, Any]]) -> 
     catalog = catalog_with_extras(ws)
     checks = {c["id"]: c for c in catalog["checks"]}
     surfaces = ws.inventory().get("surfaces", {})
+    routes = current_sast_routes(ws, active_surfaces(ws), catalog)
     ledger = ws.ledger()
     cells = ledger.setdefault("cells", {})
     accepted, rejected = 0, []
     for r in records:
-        err = validate_record(r, surfaces, checks)
+        hits = routes.get(cell_key(str(r.get("surface")), str(r.get("check"))), [])
+        err = validate_record(r, surfaces, checks) or validate_triage(r, hits, checks[r["check"]])
         if err:
             rejected.append({"record": r, "error": err})
             continue
@@ -777,6 +1041,7 @@ def apply_records(ws: Workspace, run_id: str, records: List[Dict[str, Any]]) -> 
             "test_file": r.get("test_file"), "evidence": r.get("evidence"),
             "severity": r.get("severity") or checks[r["check"]]["severity"],
             "surface_hash": surface["hash"], "catalog_version": catalog["version"],
+            "sast_ids": sorted(h["id"] for h in hits), "sast_triage": r.get("sast") or None,
             "run": run_id, "at": now_iso(), "seq": ledger["seq"],
         }
         cells[cell_key(r["surface"], r["check"])] = entry
@@ -805,6 +1070,32 @@ def validate_record(r: Dict[str, Any], surfaces: Dict[str, Any], checks: Dict[st
         return "fail results need a summary of the defect"
     if r.get("severity") and r["severity"] not in SEVERITIES:
         return f"severity must be one of {SEVERITIES}"
+    return None
+
+
+def validate_triage(r: Dict[str, Any], hits: List[Dict[str, Any]], check: Dict[str, Any]) -> Optional[str]:
+    """A static verdict must account for every static-analysis hit routed to
+    its cell: each is confirmed (then the cell fails) or dismissed with a reason."""
+    if not hits or check["method"] != "static" or r["status"] not in COVERED:
+        return None
+    triage = r.get("sast")
+    if not isinstance(triage, list):
+        return (f"{len(hits)} static-analysis hit(s) are routed to this cell; add `sast`: "
+                f"[{{id, verdict: confirmed|dismissed, reason}}] for ids {[h['id'] for h in hits]}")
+    want = {h["id"] for h in hits}
+    seen = {}
+    for t in triage:
+        if not isinstance(t, dict) or t.get("id") not in want:
+            return f"sast triage entry {t!r} does not match a hit for this cell ({sorted(want)})"
+        if t.get("verdict") not in TRIAGE_VERDICTS:
+            return f"sast triage {t['id']}: verdict must be one of {sorted(TRIAGE_VERDICTS)}"
+        if not (t.get("reason") or "").strip():
+            return f"sast triage {t['id']}: reason is required"
+        seen[t["id"]] = t["verdict"]
+    if want - set(seen):
+        return f"sast triage missing for hit ids {sorted(want - set(seen))}"
+    if "confirmed" in seen.values() and r["status"] != "fail":
+        return "a confirmed static-analysis hit means the cell fails; record status fail"
     return None
 
 
@@ -1082,6 +1373,7 @@ def write_assignment(ws: Workspace, run_id: str, data: Dict[str, Any], batch: Di
                                "only. Do not write surface tests.")
     elif stage == "static":
         doc["items"] = [i for i in batch["items"] if in_static(i)]
+        doc["sast_file"] = rel(ws.sast_path)
         doc["static_notes_dir"] = rel(base / "static-notes")
         doc["results_file"] = rel(base / "batches" / f"{bid}.static-results.json")
     elif stage == "author":
@@ -1425,6 +1717,7 @@ def cmd_report(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
             f = findings.get(fid, {})
             L.append(f"- {fid} `{f.get('surface')}` {f.get('check')}")
         L.append("")
+    L.extend(sast_report_lines(ws, run_id, checks))
     L.append("## Coverage gaps")
     L.append("")
     if not cov["gaps"]:
@@ -1460,6 +1753,37 @@ def cmd_report(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
             "open_findings": len(open_f), "coverage": cov["percent"]}
 
 
+def sast_report_lines(ws: Workspace, run_id: str, checks: Dict[str, Any]) -> List[str]:
+    doc = read_json(ws.run_dir(run_id) / "sast.json")
+    if not doc:
+        return []
+    L = ["## Static analysis", ""]
+    if doc["status"] != "ok":
+        return L + [f"Not run: {doc.get('reason')}. Cells that depend on it stay open.", ""]
+    commit = (doc.get("rules", {}).get("semsec_commit") or "?")[:12]
+    L.append(f"- semgrep {doc.get('version') or ''} with semsec rules `{commit}` "
+             f"({doc['rules'].get('files')} rule files): {len(doc['hits'])} hits, "
+             f"{doc.get('scanned', 0)} files scanned, {doc.get('carried_forward', 0)} hits carried forward")
+    triage: Dict[str, int] = {"confirmed": 0, "dismissed": 0}
+    for cell in ws.ledger().get("cells", {}).values():
+        for t in cell.get("sast_triage") or []:
+            if t.get("verdict") in triage:
+                triage[t["verdict"]] += 1
+    L.append(f"- Triage recorded: {triage['confirmed']} confirmed, {triage['dismissed']} dismissed")
+    if doc.get("errors"):
+        L.append(f"- semgrep reported {len(doc['errors'])} errors (files it could not parse)")
+    routes, unrouted = route_hits(doc["hits"], active_surfaces(ws), catalog_with_extras(ws))
+    by_check: Dict[str, int] = {}
+    for key, hs in routes.items():
+        by_check[key.split("::", 1)[1]] = by_check.get(key.split("::", 1)[1], 0) + len(hs)
+    if by_check:
+        L += ["", "| Check | Hits |", "|---|---|"]
+        L += [f"| {c} {checks.get(c, {}).get('title', '')[:70]} | {n} |" for c, n in sorted(by_check.items())]
+    if unrouted:
+        L.append(f"\n{len(unrouted)} hits are in files that belong to no surface.")
+    return L + [""]
+
+
 # ----------------------------------------------------------------------- status
 
 def cmd_status(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
@@ -1482,6 +1806,8 @@ def cmd_status(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
         "runs": len(state.get("runs", [])),
         "coverage_percent": cov["percent"], "cells": f"{cov['covered_cells']}/{cov['total_cells']}",
         "surfaces": cov["surfaces"], "gap_states": cov["by_state"], "findings": counts,
+        "sast": {k: v for k, v in (read_json(ws.sast_path, {}) or {}).items()
+                 if k in ("status", "run", "at", "reason")} or None,
     }
 
 
@@ -1515,6 +1841,10 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--file", required=True, action="append",
                    help="surface list; repeat for one file per app/mapper")
     i.add_argument("--run")
+
+    sa = sub.add_parser("sast")
+    sa.add_argument("--run")
+    sa.add_argument("--force", action="store_true", help="rescan every file, ignoring earlier results")
 
     pl = sub.add_parser("plan")
     pl.add_argument("--run")
@@ -1563,19 +1893,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 HANDLERS = {
     "init": cmd_init, "guard": cmd_guard, "run": cmd_run, "snapshot": cmd_snapshot,
-    "inventory": cmd_inventory, "plan": cmd_plan, "record": cmd_record, "batches": cmd_batches,
+    "inventory": cmd_inventory, "sast": cmd_sast, "plan": cmd_plan, "record": cmd_record, "batches": cmd_batches,
     "coverage": cmd_coverage, "findings": cmd_findings, "report": cmd_report, "status": cmd_status,
 }
 
 
 READ_ONLY = {"guard", "coverage", "status"}
+SELF_LOCKING = {"sast"}  # long-running; takes the lock only around its writes
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(Path(args.root))
     try:
-        if args.cmd in READ_ONLY or (args.cmd != "init" and not ws.dir.exists()):
+        if args.cmd in READ_ONLY | SELF_LOCKING or (args.cmd != "init" and not ws.dir.exists()):
             result = HANDLERS[args.cmd](ws, args)
         else:
             with workspace_lock(ws.lock_path):

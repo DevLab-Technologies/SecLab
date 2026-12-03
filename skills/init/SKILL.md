@@ -14,8 +14,9 @@ description: Set up SecLab in the current project - create the .seclab/ workspac
    - Any staging hosts to allow beyond localhost (add to `allowed_hosts`; a host should look like a test environment, for example `staging.` or `dev.`).
    - Test accounts: at least two users of the same role (for object-level authorization checks) and one per higher role. Credentials stay in env vars; write only the env var names to config. Suggest they put them in a git-ignored `.env.seclab` and `source` it.
    - Whether tests may create data (`rules.allow_state_changes`) and any paths to avoid.
-4. `SECLAB guard` must report `allowed: true`. Fix anything listed in `problems`.
-5. Suggest adding `.seclab/evidence/` to the project's ignore file (already in `.seclab/.gitignore`), and committing `.seclab/tests/`, `config.json`, `inventory.json`, `ledger.json`, `findings.json` and `runs/` so the scan history is tracked with the code.
-6. Tell the user they can now run `/seclab:scan`.
+4. Check `semgrep --version`. If it is missing, tell the user that `pip install semgrep` enables the rule-based static pass (bundled semsec rules, runs offline) and that `CODE-SAST` cells stay blocked without it. If the project already keeps its own semgrep rules, add their local paths to `rules.semgrep_configs`.
+5. `SECLAB guard` must report `allowed: true`. Fix anything listed in `problems`.
+6. Suggest adding `.seclab/evidence/` to the project's ignore file (already in `.seclab/.gitignore`), and committing `.seclab/tests/`, `config.json`, `inventory.json`, `ledger.json`, `findings.json`, `sast.json` and `runs/` so the scan history is tracked with the code.
+7. Tell the user they can now run `/seclab:scan`.
 
 Optional: project-specific checks go in `.seclab/checks.local.json` using the same schema as `${CLAUDE_PLUGIN_ROOT}/catalog/checks.json` (`{"checks": [...]}`, ids must not clash with built-ins).

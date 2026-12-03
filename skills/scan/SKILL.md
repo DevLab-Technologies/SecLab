@@ -40,8 +40,9 @@ These three phases run together as a pipeline of batches. Mark `static`, `author
 
 ### Before the loop
 
-1. `SECLAB plan`, then `SECLAB batches create`. If it says batches are still in progress (resumed run), skip `create` and go straight to the loop.
-2. Confirm the apps are running: for each app with a `base_url`, `SECLAB guard --url <base_url>` and a plain GET. If an app is down, ask the user to start it (or start it yourself if the project has an obvious dev command and the user agrees). Mobile apps need a simulator/emulator; see test-recipes.md. Static and author work does not need running apps, so you can start the loop while waiting for the user.
+1. `SECLAB sast`. It runs semgrep offline with the bundled semsec rules (plus any local rule paths in `rules.semgrep_configs`), rescans only files changed since its last result, and routes every hit to a surface x check cell. If it reports `status: unavailable`, tell the user once that installing semgrep (`pip install semgrep`) adds rule-based coverage and that `CODE-SAST` cells stay blocked without it, then continue. Report the hit counts by check.
+2. `SECLAB plan`, then `SECLAB batches create`. If it says batches are still in progress (resumed run), skip `create` and go straight to the loop.
+3. Confirm the apps are running: for each app with a `base_url`, `SECLAB guard --url <base_url>` and a plain GET. If an app is down, ask the user to start it (or start it yourself if the project has an obvious dev command and the user agrees). Mobile apps need a simulator/emulator; see test-recipes.md. Static and author work does not need running apps, so you can start the loop while waiting for the user.
 
 `batches create` splits the plan into batches of whole surfaces (a surface is never split, so two agents never write the same test file) and adds:
 - `h-<app>`: writes the app's shared test harness once, before any author stage of that app.
@@ -72,7 +73,7 @@ Rules:
 ### Coverage loop
 
 When the batches are complete: `SECLAB coverage --require 100`. If the exit code is non-zero, read the gaps:
-- `missing` / `stale` cells, or `retry` cells (blocked/error) whose cause you fixed (app started, account added, broken selector reported back): `SECLAB plan`, `SECLAB batches create`, run the loop again. Only the gap cells are planned.
+- `missing` / `stale` cells (a cell also turns stale when static analysis reports a hit its result did not account for), or `retry` cells (blocked/error) whose cause you fixed (app started, account added, broken selector reported back): `SECLAB plan`, `SECLAB batches create`, run the loop again. Only the gap cells are planned.
 - If a cell is truly blocked by something only the user can provide (an account, a device, a feature flag), leave it `blocked` with the reason and tell the user.
 
 Loop at most 3 times. 100% means every cell has a current pass, fail or justified not_applicable. Never mark a cell not_applicable to reach 100%; the reason must say why the check cannot apply to that surface.

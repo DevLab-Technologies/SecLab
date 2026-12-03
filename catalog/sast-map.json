@@ -1,0 +1,24 @@
+{
+  "note": "Routes static-analysis rule hits to SecLab checks. A hit goes to the first listed check that applies to a surface containing the file; otherwise to the app's codebase surface; otherwise to the fallback check. Rules not listed here are routed by the CWE ids in their metadata, matched against each check's `cwe` list in catalog order.",
+  "fallback": "CODE-SAST",
+  "rules": {
+    "robusta-vibe-prisma-deletemany-no-owner": ["AUTHZ-01", "AUTHZ-02"],
+    "robusta-vibe-prisma-updatemany-no-owner": ["AUTHZ-01", "AUTHZ-02"],
+    "robusta-vibe-drizzle-delete-no-where": ["AUTHZ-01", "AUTHZ-02"],
+    "robusta-vibe-drizzle-update-no-where": ["AUTHZ-01", "AUTHZ-02"],
+    "robusta-vibe-supabase-anon-delete": ["AUTHZ-01", "AUTHN-01"],
+    "robusta-vibe-supabase-rls-disabled": ["AUTHZ-01", "AUTHZ-02"],
+    "robusta-vibe-supabase-rls-bypass-sql": ["AUTHZ-01"],
+    "robusta-vibe-supabase-rls-not-enabled": ["AUTHZ-01"],
+    "robusta-vibe-supabase-rls-permissive-policy": ["AUTHZ-01"],
+    "robusta-vibe-firebase-rules-open-read": ["AUTHZ-01", "AUTHN-01"],
+    "robusta-vibe-firebase-rules-open-write": ["AUTHZ-01", "AUTHN-01"],
+    "robusta-py-crypto-ecb-mode": ["CODE-CRYPTO"],
+    "robusta-js-crypto-createcipher": ["CODE-CRYPTO"],
+    "robusta-vibe-graphql-introspection-enabled": ["CODE-CONFIG"],
+    "robusta-vibe-nextjs-public-env-secret": ["CODE-SECRETS"],
+    "robusta-js-xss-taint-express": ["XSS-01"],
+    "robusta-php-xss-taint": ["XSS-01"],
+    "robusta-vibe-cookie-token-client": ["SESS-01", "DATA-01"]
+  }
+}

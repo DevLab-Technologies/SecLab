@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/RobustaStudio/semsec",
+  "commit": "521800cb452e84070ddb4b24ebb9f7d99867c091",
+  "license": "MIT",
+  "note": "Vendored copy of the rule files. Refresh with scripts/sync-semsec.sh."
+}

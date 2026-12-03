@@ -25,11 +25,11 @@ claude plugin marketplace add DevLab-Technologies/SecLab
 claude plugin install seclab@devlab
 ```
 
-The repository is private: installing and updating need read access to it through your git credentials (SSH key or `gh auth login`). For background auto-updates, also set `GITHUB_TOKEN` or `GH_TOKEN` with access to the repository; otherwise run `claude plugin update seclab@devlab`.
+To update later, run `claude plugin update seclab@devlab`.
 
 To work on the plugin itself, add your clone as the marketplace instead: `claude plugin marketplace add ./SecLab`.
 
-Requirements: Python 3.9+. Per stack, as needed: `pytest`+`httpx` or the project's JS test runner for APIs, Playwright for web screens, Maestro for mobile screens. Optional, used when installed: `gitleaks`, `osv-scanner`, `pip-audit`, `npm audit`, `semgrep` with local rules.
+Requirements: Python 3.9+. Per stack, as needed: `pytest`+`httpx` or the project's JS test runner for APIs, Playwright for web screens, Maestro for mobile screens. Recommended: `semgrep` (`pip install semgrep` or `brew install semgrep`) for the rule-based static pass; without it the scan still runs, with `CODE-SAST` cells left blocked. Optional, used when installed: `gitleaks`, `osv-scanner`, `pip-audit`, `npm audit`.
 
 ## Use
 
@@ -38,7 +38,7 @@ In the project you want to test:
 | Command | What it does |
 |---|---|
 | `/seclab:init` | Creates `.seclab/`, detects apps, records the testing authorization, allowed hosts and test accounts |
-| `/seclab:scan` | Runs or resumes a scan: snapshot, inventory, static audit, author tests, execute, findings, report |
+| `/seclab:scan` | Runs or resumes a scan: snapshot, inventory, static analysis and audit, author tests, execute, findings, report |
 | `/seclab:scan full --new` | Abandons an active run and does a full scan |
 | `/seclab:status` | Coverage, gaps, open findings, active run, changes since the last scan |
 | `/seclab:report` | Regenerates the report; `accept <id> <reason>`, `explain <id>` |
@@ -48,14 +48,26 @@ Test-account credentials are read from environment variables named in the config
 ## Pipeline
 
 ```
-snapshot -> inventory -> [ static -> author -> execute ] x N batches -> findings -> report
-   |            |                 |         |         |                    |
- file hashes  one surface-     code-     test-     test-              new / open /
- + diff vs    mapper per app   auditor   author    runner             fixed / regressed
- last scan    (parallel)
+snapshot -> inventory -> sast -> [ static -> author -> execute ] x N batches -> findings -> report
+   |            |           |          |         |         |                    |
+ file hashes  one surface-  semgrep   code-     test-     test-              new / open /
+ + diff vs    mapper per    + semsec  auditor   author    runner             fixed / regressed
+ last scan    app (parallel) rules
 ```
 
 Each phase is checkpointed in `.seclab/runs/<run>/run.json`; an interrupted scan resumes at the first unfinished phase.
+
+## Static analysis
+
+Before the agents audit code, `seclab.py sast` runs [semgrep](https://semgrep.dev) offline with the [semsec](https://github.com/RobustaStudio/semsec) rules bundled in `rules/semsec/` (MIT, pinned commit in `SOURCE.json`) - injection taint rules for Python, JavaScript, Java and PHP, access control, ORM misuse, client-side XSS, webhooks, serverless and secrets.
+
+- Each hit is routed to a surface x check cell: by rule (`catalog/sast-map.json`), else by its CWE against the `cwe` lists in the catalog. A hit in an endpoint's or screen's source file goes to that surface; anything else goes to the app's codebase surface, and hits no check covers go to `CODE-SAST`.
+- The code auditor gets the hits with its assignment and must confirm or dismiss each one with a reason before a static verdict is accepted. A confirmed hit fails the cell. For dynamic checks the hits steer the test author to the flagged parameter.
+- A new hit on a cell that already has a result (for example after a rules update) makes that cell stale, so it is re-verified.
+- Only changed files are rescanned; matched source text is never stored. Add your own rules as local paths in `rules.semgrep_configs`; registry ids and URLs are refused.
+- Without semgrep the scan still runs, and `CODE-SAST` cells stay blocked until it is installed.
+
+Maintainers refresh the rules with `scripts/sync-semsec.sh [ref]`.
 
 ## Parallel execution
 
@@ -84,10 +96,11 @@ Set `max_parallel_execute` to 1 if the app allows one session per account or tes
   inventory.json       surfaces with source files, tags and content hash
   ledger.json          latest verdict per surface x check cell
   findings.json        finding lifecycle and history
+  sast.json            latest static-analysis hits (rule, file, line; no source text)
   tests/<app>/         generated security tests (commit these)
   evidence/<run>/      raw outputs, screenshots (git-ignored)
   baselines/<run>.json file-hash manifest of each completed scan
-  runs/<run>/          run.json, snapshot, changes, plan, batches.json, results.jsonl, report.md
+  runs/<run>/          run.json, snapshot, changes, sast.json, plan, batches.json, results.jsonl, report.md
   runs/<run>/batches/  per-batch assignment files and agent outputs
   REPORT.md            latest report
 ```
@@ -113,7 +126,7 @@ Coverage is measured against the catalog and the mapped surfaces. It shows what 
 `scripts/seclab.py` (stdlib only) handles all bookkeeping deterministically:
 
 ```
-init | guard | run start|show|phase|finish | snapshot | inventory | plan | record
+init | guard | run start|show|phase|finish | snapshot | inventory | sast | plan | record
 batches create|next|done|release|status | coverage | findings sync|list|accept | report | status
 ```
 
@@ -126,4 +139,9 @@ python3 -m unittest discover -s tests
 ## Extending
 
 - Add checks: append to `catalog/checks.json` and bump `version` (re-plans affected cells), or add project-specific ones in `.seclab/checks.local.json`.
+- Route static-analysis hits: give a check a `cwe` list in the catalog, or map a rule id to checks in `catalog/sast-map.json`.
 - Add a surface tag: document it in `skills/scan/references/inventory-format.md` and reference it in a check's `only_tags`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The rules in `rules/semsec/` are from [semsec](https://github.com/RobustaStudio/semsec) by Robusta Studio, MIT licensed; their licence is in `rules/semsec/LICENSE` and the upstream commit in `rules/semsec/SOURCE.json`.

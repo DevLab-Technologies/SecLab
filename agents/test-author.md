@@ -25,7 +25,7 @@ When the stage is `harness`, create or update only `.seclab/tests/<app>/seclab_h
 
 ## Method (author stage)
 
-1. Read the surface's source files and static notes so each test targets the real parameter, field, role and flow.
+1. Read the surface's source files and static notes so each test targets the real parameter, field, role and flow. Items may carry `sast` hits (rule, file, line, message): use them to aim the test at the flagged parameter or sink; the test still decides the verdict.
 2. Use the app's shared harness `.seclab/tests/<app>/seclab_harness.*`; do not edit it, because other authors use it at the same time. If you need a helper it lacks, write it in your surface's test file and mention it under `needs`. Look at existing tests in `.seclab/tests/<app>/` and keep their style.
 3. For `stale` cells, update the existing test file to match the changed code instead of starting over; keep test names stable.
 4. Write one test per check, named with the check id, in the surface's file. Set the surface id constant (see recipes).

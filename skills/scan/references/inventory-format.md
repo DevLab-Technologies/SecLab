@@ -66,6 +66,7 @@ Tags decide which checks apply. Be precise; a missing tag means a check is never
 | `file-upload` | accepts files |
 | `file-access` | reads/writes server files based on input (download, export, template, path) |
 | `fetches-url` | server fetches a URL or host the caller influences (webhooks, image proxy, import from URL) |
+| `webhook` | receives callbacks from a third party (payment, auth, messaging, Git hosting) whose payload carries a signature |
 | `redirects` | redirects to a target derived from input (`next=`, `returnUrl=`) |
 | `stores-data` | mobile: persists tokens or personal data on device |
 | `deep-link` | mobile: reachable via deep link / URL scheme / exported component |
