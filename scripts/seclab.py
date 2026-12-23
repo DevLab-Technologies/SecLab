@@ -44,6 +44,7 @@ from urllib.parse import urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 CATALOG_PATH = PLUGIN_ROOT / "catalog" / "checks.json"
+GUIDANCE_PATH = PLUGIN_ROOT / "catalog" / "guidance.json"
 SAST_MAP_PATH = PLUGIN_ROOT / "catalog" / "sast-map.json"
 SEMSEC_DIR = PLUGIN_ROOT / "rules" / "semsec"
 WS_NAME = ".seclab"
@@ -52,6 +53,10 @@ PHASES = ["snapshot", "inventory", "static", "author", "execute", "findings", "r
 STATUSES = {"pass", "fail", "not_applicable", "blocked", "error"}
 COVERED = {"pass", "fail", "not_applicable"}
 NEEDS_REASON = {"not_applicable", "blocked", "error"}
+OPEN_FINDINGS = ("open", "regressed")
+STEP_FIELDS = ("reproduce", "fix")
+# What a finding takes over from the latest failing result of its cell.
+RESULT_FIELDS = ("severity", "summary", "test_file", "evidence", *STEP_FIELDS)
 SEVERITIES = ["critical", "high", "medium", "low", "info"]
 SURFACE_KINDS = {"api_endpoint", "web_screen", "mobile_screen", "codebase"}
 APP_KINDS = {"backend", "web", "mobile"}
@@ -231,6 +236,21 @@ def catalog_with_extras(ws: Workspace) -> Dict[str, Any]:
             raise SeclabError(f"checks.local.json redefines built-in check {check['id']}")
         catalog["checks"].append(check)
     return catalog
+
+
+def check_guidance(check: Dict[str, Any]) -> Dict[str, List[str]]:
+    """General steps to reproduce and fix a failure of this check, used when a
+    result has none of its own. A project-specific check brings its own
+    `reproduce` and `fix`. The texts are not part of the catalog version:
+    editing them never makes a result stale."""
+    general = (read_json(GUIDANCE_PATH, {}) or {}).get(check.get("id"), {})
+    return {k: step_list(check.get(k) or general.get(k)) or [] for k in STEP_FIELDS}
+
+
+def step_list(value: Any) -> Optional[List[str]]:
+    """Steps given as one text or as a list, as a list of non-empty texts."""
+    steps = [value] if isinstance(value, str) else value or []
+    return [s.strip() for s in steps if s.strip()] or None
 
 
 # ------------------------------------------------------------------------ init
@@ -1040,6 +1060,7 @@ def apply_records(ws: Workspace, run_id: str, records: List[Dict[str, Any]]) -> 
             "reason": r.get("reason"), "summary": r.get("summary"),
             "test_file": r.get("test_file"), "evidence": r.get("evidence"),
             "severity": r.get("severity") or checks[r["check"]]["severity"],
+            **{k: step_list(r.get(k)) for k in STEP_FIELDS},
             "surface_hash": surface["hash"], "catalog_version": catalog["version"],
             "sast_ids": sorted(h["id"] for h in hits), "sast_triage": r.get("sast") or None,
             "run": run_id, "at": now_iso(), "seq": ledger["seq"],
@@ -1070,6 +1091,11 @@ def validate_record(r: Dict[str, Any], surfaces: Dict[str, Any], checks: Dict[st
         return "fail results need a summary of the defect"
     if r.get("severity") and r["severity"] not in SEVERITIES:
         return f"severity must be one of {SEVERITIES}"
+    for field in STEP_FIELDS:
+        value = r.get(field)
+        if value is not None and not isinstance(value, str) and not (
+                isinstance(value, list) and all(isinstance(step, str) for step in value)):
+            return f"{field} must be a list of texts, one per step"
     return None
 
 
@@ -1572,6 +1598,49 @@ def finding_id(surface: str, check: str) -> str:
     return "F-" + sha256_bytes(f"{surface}::{check}".encode())[:10]
 
 
+def reconcile_findings(findings: Dict[str, Any], surfaces: Dict[str, Any], cells: Dict[str, Any],
+                       run_id: Optional[str]) -> Dict[str, List[str]]:
+    """Bring `findings` in line with the ledger, in place, and return the ids
+    by kind of change. Also used by the dashboard, on a copy, to show the
+    results recorded since the last `findings sync`."""
+    changes: Dict[str, List[str]] = {"new": [], "regressed": [], "fixed": [], "still_open": [], "obsolete": []}
+    for cell in cells.values():
+        fid = finding_id(cell["surface"], cell["check"])
+        existing = findings.get(fid)
+        surface = surfaces.get(cell["surface"], {})
+        if surface.get("status") != "active":
+            if existing and existing["status"] in OPEN_FINDINGS:
+                existing["status"] = "obsolete"
+                existing["history"].append({"at": now_iso(), "run": run_id, "event": "surface removed"})
+                changes["obsolete"].append(fid)
+            continue
+        if cell["status"] == "fail":
+            if existing is None:
+                findings[fid] = {
+                    "id": fid, "surface": cell["surface"], "check": cell["check"],
+                    **{k: cell.get(k) for k in RESULT_FIELDS},
+                    "status": "open", "first_seen": cell["run"], "last_seen": cell["run"],
+                    "history": [{"at": now_iso(), "run": cell["run"], "event": "opened"}],
+                }
+                changes["new"].append(fid)
+                continue
+            if existing["status"] == "accepted":
+                continue  # accepted findings stay accepted
+            existing.update({k: cell[k] for k in RESULT_FIELDS if cell.get(k)}, last_seen=cell["run"])
+            if existing["status"] in OPEN_FINDINGS:
+                changes["still_open"].append(fid)
+            else:
+                existing["status"] = "regressed"
+                existing["history"].append({"at": now_iso(), "run": cell["run"], "event": "regressed"})
+                changes["regressed"].append(fid)
+        elif cell["status"] in ("pass", "not_applicable") and existing and existing["status"] in OPEN_FINDINGS:
+            existing["status"] = "fixed"
+            existing["fixed_in"] = cell["run"]
+            existing["history"].append({"at": now_iso(), "run": cell["run"], "event": "fixed"})
+            changes["fixed"].append(fid)
+    return changes
+
+
 def cmd_findings(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     ws.require()
     if args.action == "list":
@@ -1596,46 +1665,7 @@ def cmd_findings(ws: Workspace, args: argparse.Namespace) -> Dict[str, Any]:
     run_id = active_run_id(ws, args.run)
     data = ws.findings()
     findings = data.setdefault("findings", {})
-    surfaces = ws.inventory().get("surfaces", {})
-    cells = ws.ledger().get("cells", {})
-    changes = {"new": [], "regressed": [], "fixed": [], "still_open": [], "obsolete": []}
-    for key, cell in cells.items():
-        fid = finding_id(cell["surface"], cell["check"])
-        existing = findings.get(fid)
-        surface = surfaces.get(cell["surface"], {})
-        if surface.get("status") != "active":
-            if existing and existing["status"] in ("open", "regressed"):
-                existing["status"] = "obsolete"
-                existing["history"].append({"at": now_iso(), "run": run_id, "event": "surface removed"})
-                changes["obsolete"].append(fid)
-            continue
-        if cell["status"] == "fail":
-            if existing is None:
-                findings[fid] = {
-                    "id": fid, "surface": cell["surface"], "check": cell["check"],
-                    "severity": cell["severity"], "summary": cell.get("summary"),
-                    "status": "open", "first_seen": cell["run"], "last_seen": cell["run"],
-                    "test_file": cell.get("test_file"), "evidence": cell.get("evidence"),
-                    "history": [{"at": now_iso(), "run": cell["run"], "event": "opened"}],
-                }
-                changes["new"].append(fid)
-            elif existing["status"] in ("fixed", "obsolete"):
-                existing.update({"status": "regressed", "last_seen": cell["run"],
-                                 "summary": cell.get("summary") or existing["summary"],
-                                 "severity": cell["severity"], "evidence": cell.get("evidence")})
-                existing["history"].append({"at": now_iso(), "run": cell["run"], "event": "regressed"})
-                changes["regressed"].append(fid)
-            elif existing["status"] in ("open", "regressed"):
-                if existing["last_seen"] != cell["run"]:
-                    existing["last_seen"] = cell["run"]
-                    existing["evidence"] = cell.get("evidence") or existing.get("evidence")
-                changes["still_open"].append(fid)
-            # accepted findings stay accepted
-        elif cell["status"] in ("pass", "not_applicable") and existing and existing["status"] in ("open", "regressed"):
-            existing["status"] = "fixed"
-            existing["fixed_in"] = cell["run"]
-            existing["history"].append({"at": now_iso(), "run": cell["run"], "event": "fixed"})
-            changes["fixed"].append(fid)
+    changes = reconcile_findings(findings, ws.inventory().get("surfaces", {}), ws.ledger().get("cells", {}), run_id)
     data["updated_at"] = now_iso()
     write_json(ws.findings_path, data)
     write_json(ws.run_dir(run_id) / "findings-diff.json", changes)

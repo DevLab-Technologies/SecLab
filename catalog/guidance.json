@@ -1,0 +1,162 @@
+{
+  "AUTHN-01": {
+    "reproduce": ["Call the endpoint or open the screen in a fresh session, without any credentials.", "Expected: 401/403 or a redirect to the login page. The issue is present if protected content or a success response comes back."],
+    "fix": ["Require authentication on the server for this route, in the shared middleware or guard rather than in the handler or the client.", "Make routes private by default and keep an explicit list of public ones, so a new route cannot be left open by accident."]
+  },
+  "AUTHN-02": {
+    "reproduce": ["Call the endpoint with three invalid variants of a test account's token (expired, changed signature, unsigned with `alg: none`).", "Expected: 401 each time. The issue is present if any of them is accepted."],
+    "fix": ["Verify the signature with a fixed list of allowed algorithms; never take the algorithm from the token.", "Check expiry, issuer and audience on every request, using a maintained token library.", "Answer every invalid token with the same 401."]
+  },
+  "AUTHN-03": {
+    "reproduce": ["Submit the form or call the endpoint repeatedly (30 requests at most) with a wrong password for your own test account.", "Expected: a 429, a delay or a lockout. The issue is present if every attempt is processed the same way."],
+    "fix": ["Limit attempts per account and per client address, in a store shared by all server instances.", "Slow down or temporarily lock after repeated failures, and return 429 with `Retry-After`.", "Cover signup, password reset and one-time-code endpoints as well as login."]
+  },
+  "AUTHN-04": {
+    "reproduce": ["Send the same request once for an existing test account and once for an address that has no account.", "Compare status code, message and response time. The issue is present if they tell the two cases apart."],
+    "fix": ["Return the same status and message whether or not the account exists.", "Do the same amount of work in both cases (for example hash a dummy password), and send reset emails in the background."]
+  },
+  "AUTHN-05": {
+    "reproduce": ["With a test account, try a short, common password, and use a password reset link twice.", "Expected: the weak password and the second use are refused. The issue is present if either is accepted."],
+    "fix": ["Enforce a minimum length and refuse common or leaked passwords on the server.", "Make reset tokens random, single-use and short-lived, and store only their hash.", "Invalidate open reset tokens and sessions once the password changes."]
+  },
+  "AUTHN-06": {
+    "reproduce": ["Send a test payload to the webhook without a signature, then with a wrong one.", "Expected: both are rejected before anything is processed. The issue is present if either is accepted."],
+    "fix": ["Verify the provider's signature over the raw request body, before parsing it, with a constant-time comparison.", "Reject old timestamps and event ids that were already processed.", "Refuse all requests when the signing secret is not configured."]
+  },
+  "SESS-01": {
+    "reproduce": ["Log in with a test account and look at the `Set-Cookie` headers of the response.", "The issue is present if the session cookie lacks `Secure`, `HttpOnly` or `SameSite`."],
+    "fix": ["Set `Secure`, `HttpOnly` and `SameSite=Lax` (or `Strict`) in the central session or cookie configuration.", "Use the narrowest `Domain` and `Path` that work."]
+  },
+  "SESS-02": {
+    "reproduce": ["Log in with a test account and keep a copy of its session cookie or token.", "Log out or change the password, then repeat a request with the old value.", "Expected: 401. The issue is present if the old session still works."],
+    "fix": ["Delete or revoke the session on the server at logout; clearing the cookie is not enough.", "Revoke all other sessions and refresh tokens on a password change.", "For stateless tokens, use a short lifetime and a token version or revocation list."]
+  },
+  "AUTHZ-01": {
+    "reproduce": ["With test account A, create an object and note its id.", "With test account B, request that id (read, then update or delete where the route allows it).", "Expected: 403 or 404 and an unchanged object. The issue is present if B can read or change it."],
+    "fix": ["Limit the query itself to objects the caller may access (for example `where id = ? and owner_id = current user`), instead of loading by id only.", "Put the ownership rule in one shared policy and apply it to read, update, delete and nested routes.", "Take the owner or tenant from the session, never from the request."]
+  },
+  "AUTHZ-02": {
+    "reproduce": ["Log in with the lowest-privileged test account.", "Call the function directly, even if its button is hidden in the interface.", "Expected: 403. The issue is present if the call is carried out."],
+    "fix": ["Check the required role or permission on the server for this function.", "Deny by default, and declare the needed permission next to each route.", "Do not rely on hidden menus or client-side checks."]
+  },
+  "AUTHZ-03": {
+    "reproduce": ["Send a normal create or update request with an extra field the caller must not set, such as `role` or `owner_id`.", "Read the object again. The issue is present if the extra value was stored."],
+    "fix": ["Accept only an explicit list of fields per operation (a request schema or DTO); do not bind the whole body to the model.", "Reject unknown fields, and set privileged ones only in server code."]
+  },
+  "AUTHZ-04": {
+    "reproduce": ["Call the endpoint with a normal test account and look at the complete response body.", "The issue is present if it contains fields this role does not need or may not see, such as internal ids, other people's contact data or hashes."],
+    "fix": ["Build the response from an explicit list of fields per role, not by serializing the database model.", "Filter on the server; hiding a field in the interface does not protect it.", "Add a test that compares the response keys with the allowed list."]
+  },
+  "INPUT-01": {
+    "reproduce": ["Send the request with a wrong type, an over-long string and an out-of-range number, one at a time.", "Expected: a 4xx with a clear message. The issue is present if a value is accepted or causes a 5xx."],
+    "fix": ["Validate type, length, range and format on the server with a schema, before any business logic runs.", "Turn validation errors into a 4xx in one shared error handler.", "Keep matching limits in the database as a second line of defence."]
+  },
+  "INPUT-02": {
+    "reproduce": ["Send a single quote (`'`) as a harmless marker in the affected parameter and compare with a normal value.", "Expected: it is treated as plain text. The issue is present if it causes a query error or changes the result."],
+    "fix": ["Use parameterized queries or the ORM's bound parameters; never build queries by joining strings.", "Take table names, columns and sort directions from an allow-list, since they cannot be bound.", "For document stores, require plain values so an object or operator cannot be passed in."]
+  },
+  "INPUT-03": {
+    "reproduce": ["Open the source location in the evidence and follow the input to the command, eval or template call.", "The issue is present if request data reaches that call without a strict allow-list."],
+    "fix": ["Remove the dynamic execution where possible, and use a library function instead of a shell command.", "If a process is needed, pass arguments as a list without a shell and allow only known values.", "Pass user input to templates as data; never compile it as a template."]
+  },
+  "INPUT-04": {
+    "reproduce": ["Send a file name containing `../` that points to a harmless name in the parent folder.", "Expected: a 4xx. The issue is present if the server tries to use the path outside the allowed directory."],
+    "fix": ["Resolve the full path, including symbolic links, and check that it is still inside the allowed directory.", "Prefer looking files up by an id over accepting a path from the client.", "Run the service with access only to the folders it needs."]
+  },
+  "INPUT-05": {
+    "reproduce": ["Open the source location in the evidence and follow the input to the deserializer, XML parser or object merge.", "The issue is present if untrusted data gets there with the unsafe defaults still on."],
+    "fix": ["Use a plain data format such as JSON with a schema; do not use native object deserialization on input.", "Turn off external entities and document type declarations in XML parsers.", "Reject `__proto__`, `constructor` and `prototype` keys before merging objects."]
+  },
+  "XSS-01": {
+    "reproduce": ["Save the harmless marker `<i data-seclab=\"test\">x</i>` through the affected input and open the screen that shows it.", "Expected: the text appears literally. The issue is present if the page contains a real `<i>` element."],
+    "fix": ["Rely on the framework's automatic output encoding, and encode for the place where the value is used (HTML, attribute, URL, script).", "If rich text is needed, clean it with a maintained sanitizer and a short list of allowed tags.", "Add a Content-Security-Policy without `unsafe-inline` as a second barrier."]
+  },
+  "XSS-02": {
+    "reproduce": ["Open the source location in the evidence and follow the value from the URL, hash or message to the DOM call.", "The issue is present if it arrives there without sanitizing, or a message handler does not check the origin."],
+    "fix": ["Use `textContent` or normal framework bindings instead of raw HTML calls.", "If HTML is required, sanitize it right before it is inserted.", "Check `event.origin` against an allow-list in message handlers, and allow only `http(s)` links."]
+  },
+  "CSRF-01": {
+    "reproduce": ["Repeat a state-changing request of a logged-in test account without the CSRF token and with a foreign `Origin` header.", "Expected: it is rejected. The issue is present if the change is made."],
+    "fix": ["Turn on the framework's CSRF protection for all state-changing routes that use cookies.", "Set `SameSite` on the session cookie and check the `Origin` header.", "Never change state in a GET request."]
+  },
+  "SSRF-01": {
+    "reproduce": ["Submit a URL that points to a private address, such as `http://127.0.0.1/`, in the affected field.", "Expected: it is refused before any request is made. The issue is present if the server tries to fetch it."],
+    "fix": ["Allow only known hosts and the `https` scheme where the feature permits it.", "Resolve the host name, refuse private, loopback and link-local addresses, and connect to the address that was checked.", "Check every redirect again or turn redirects off, and restrict outgoing traffic at the network level."]
+  },
+  "UPLOAD-01": {
+    "reproduce": ["With a test account, upload a harmless text file renamed to a disallowed type, then a file above the size limit.", "Expected: both are refused. The issue is present if either is stored, or served back as active content."],
+    "fix": ["Check size and real content type on the server against an allow-list; do not trust the name or the `Content-Type` header.", "Store files outside the web root under generated names.", "Serve them from a separate origin or with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`."]
+  },
+  "REDIR-01": {
+    "reproduce": ["Open the URL with the redirect parameter set to `https://seclab-canary.invalid`.", "Expected: the target is refused or replaced by a default page. The issue is present if the response redirects there."],
+    "fix": ["Accept only relative paths or targets from an allow-list, and fall back to a safe default page.", "Parse the URL before checking it, so `//host` and `/\\host` are not taken for relative paths."]
+  },
+  "RATE-01": {
+    "reproduce": ["Send up to 30 quick requests to the endpoint, and one with a very large page size.", "Expected: a 429 and a capped page size. The issue is present if everything is served in full."],
+    "fix": ["Limit requests per user and per client address in shared middleware, and return 429 with `Retry-After`.", "Set a default and a maximum page size on the server.", "Use stricter limits, or a queue, for expensive operations."]
+  },
+  "ERR-01": {
+    "reproduce": ["Send a malformed request (wrong type or broken JSON) to the endpoint.", "Look at the response body. The issue is present if it shows a stack trace, a query, a file path or a library error."],
+    "fix": ["Handle errors in one global handler that returns a generic message and a request id.", "Log the details on the server only.", "Turn debug mode off outside local development."]
+  },
+  "HDR-01": {
+    "reproduce": ["Open the page and look at the response headers of the main document, for example with `curl -I`.", "The issue is present if one of the expected headers is missing or too permissive."],
+    "fix": ["Set the headers once, in the web server, proxy or framework configuration: Content-Security-Policy with `frame-ancestors`, X-Content-Type-Options, Referrer-Policy, and HSTS on HTTPS.", "Introduce the CSP with `Content-Security-Policy-Report-Only` first, then enforce it."]
+  },
+  "CORS-01": {
+    "reproduce": ["Call the endpoint with the header `Origin: https://seclab-canary.invalid`.", "The issue is present if that origin comes back in `Access-Control-Allow-Origin` together with `Access-Control-Allow-Credentials: true`."],
+    "fix": ["Compare the origin with an exact allow-list per environment; do not echo it or match with loose patterns.", "Allow credentials only for origins that need them."]
+  },
+  "DATA-01": {
+    "reproduce": ["Use the feature with a test account, then look at the URL, browser or app storage, and the server logs.", "The issue is present if tokens, passwords or personal data appear there."],
+    "fix": ["Send sensitive values in the request body or a header, never in the URL.", "Keep session tokens in `HttpOnly` cookies or the platform's secure storage.", "Mask sensitive fields in the logger and in analytics events, and delete what was already stored."]
+  },
+  "CODE-SECRETS": {
+    "reproduce": ["Open the file and line in the evidence and check whether the value is a real credential and not a placeholder.", "Search the git history for the same file: removing the line does not remove earlier versions."],
+    "fix": ["Revoke and replace the secret first; assume it is known.", "Load it from an environment variable or a secret manager.", "Remove it from build output and git history where needed, and add a secret scan to CI."]
+  },
+  "CODE-DEPS": {
+    "reproduce": ["Run the dependency audit of the ecosystem, such as `npm audit` or `pip-audit`, in the app's folder.", "Check whether the app uses the vulnerable part of each reported package."],
+    "fix": ["Update to the first fixed version and commit the lock file.", "If the package is indirect, update its parent or override the version.", "Without a fix, replace the package or avoid the vulnerable feature, and run the audit in CI."]
+  },
+  "CODE-CRYPTO": {
+    "reproduce": ["Open the source location in the evidence and check what the algorithm or random value protects.", "The issue is present if it protects passwords, tokens, signatures or connections."],
+    "fix": ["Hash passwords with argon2id, scrypt or bcrypt, and rehash old ones at the next login.", "Use SHA-256 or better for integrity, authenticated encryption such as AES-GCM, and a secure random generator for tokens.", "Turn TLS certificate verification back on."]
+  },
+  "CODE-CONFIG": {
+    "reproduce": ["Open the configuration in the evidence and check which value applies in production.", "The issue is present if the unsafe value is the default or is set there."],
+    "fix": ["Make the safe value the default, and require an explicit setting for local development.", "Refuse to start in production with debug on or required settings missing.", "Put admin interfaces behind authentication and a restricted network."]
+  },
+  "CODE-LOGGING": {
+    "reproduce": ["Open the source location in the evidence and check what is logged.", "The issue is present if secrets or personal data are written, or if logins, denials and permission changes leave no entry."],
+    "fix": ["Log logins, failed logins, denied access and permission changes with user id, time and request id.", "Mask secrets and personal data in the logger itself, so no call can leak them."]
+  },
+  "CODE-SAST": {
+    "reproduce": ["Open the file and line of each confirmed static-analysis hit and read the rule's message.", "Follow the flagged value from its source to its use, and check that nothing in between makes it safe."],
+    "fix": ["Fix the flagged pattern as the rule's message describes, at the place where the untrusted value enters.", "Look for the same pattern elsewhere in the code and move the safe version into a shared helper."]
+  },
+  "MOB-STORAGE": {
+    "reproduce": ["Log in with a test account on a simulator or emulator and look through the app's sandbox folder.", "The issue is present if tokens or sensitive data are readable in preferences, plain files or a database."],
+    "fix": ["Store tokens in the Keychain (iOS) or with Keystore-backed encryption (Android).", "Move existing values at the next start and delete the old copies.", "Clear sensitive data at logout."]
+  },
+  "MOB-NETWORK": {
+    "reproduce": ["Open the network configuration in the evidence (`Info.plist`, `network_security_config.xml` or the HTTP client).", "The issue is present if release builds allow cleartext traffic or accept any certificate."],
+    "fix": ["Turn off cleartext traffic, and limit exceptions to debug builds and local hosts.", "Remove custom trust managers and callbacks that accept every certificate.", "Add certificate pinning where the risk calls for it, with a backup pin."]
+  },
+  "MOB-PLATFORM": {
+    "reproduce": ["Open the screen by its deep link while logged out, then with unexpected parameters.", "Expected: the login screen, or a safe error. The issue is present if protected content opens or an action runs."],
+    "fix": ["Do not export components unless other apps need them, and protect those with a permission.", "Validate every deep-link parameter, and check the login before opening the target screen.", "Use verified app links or universal links, and ask before a link triggers an action."]
+  },
+  "MOB-WEBVIEW": {
+    "reproduce": ["Open the WebView setup in the evidence and check its settings and the addresses it can load.", "The issue is present if a JavaScript bridge or file access is on together with content the app does not control."],
+    "fix": ["Turn off JavaScript, file access and bridges unless the feature needs them.", "Load only `https` addresses from an allow-list, and open other links in the system browser.", "Check the page's origin before answering a bridge call."]
+  },
+  "MOB-PRIVACY": {
+    "reproduce": ["Open the screen with a test account, send the app to the background and look at the app switcher.", "The issue is present if sensitive data is readable there, in the logs or on the clipboard."],
+    "fix": ["Set `FLAG_SECURE` on Android, and cover the screen when the app goes to the background on iOS.", "Remove sensitive values from release logs, and keep them off the shared clipboard or let them expire."]
+  },
+  "MOB-BUILD": {
+    "reproduce": ["Look at the release configuration in the evidence, or at the merged manifest of a release build.", "The issue is present if it is debuggable, backs up sensitive data or asks for permissions it does not use."],
+    "fix": ["Turn `debuggable` off for release builds and check it in CI.", "Turn off backups or exclude sensitive files from them.", "Remove permissions no feature uses."]
+  }
+}

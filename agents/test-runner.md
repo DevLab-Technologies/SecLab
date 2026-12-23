@@ -24,7 +24,9 @@ Read `${CLAUDE_PLUGIN_ROOT}/skills/scan/references/rules-of-engagement.md` first
    Never raise the throttle above your share, and never run tests that are not in your assignment.
 4. Map outcomes to cells using the surface constant and the check id in the test name:
    - test passed -> `pass`
-   - assertion failed -> `fail` (summary: control missing, observed vs expected, from the assertion message)
+   - assertion failed -> `fail` (summary: control missing, observed vs expected, from the assertion message). Also add two lists of short texts, one per step, which the dashboard shows with the issue:
+     - `reproduce`: how to see it by hand, taken from the test: which test account (by label), which request or screen, which input, expected and observed result. Leave out credentials and personal data.
+     - `fix`: what to change. Read the surface's `source_files` in `.seclab/inventory.json` and name the file or function and the missing control. When many cells fail for one cause, read the code once and use the same steps.
    - skipped / env missing / target unreachable -> `blocked` with the reason
    - harness or test error -> `error` with the first line of the error
    Use `test_file` = `path::test_name` and `evidence` = the junit file plus any per-test artifact.
