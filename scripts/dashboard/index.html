@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SecLab dashboard</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f5; --panel: #ffffff; --text: #191919; --muted: #666666; --line: #e7e7e7; --empty: #dcdcda;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d; --neutral: #8f8f8f; --run: #2f6fdb;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111111; --panel: #191919; --text: #efefef; --muted: #9c9c9c; --line: #303030; --empty: #3a3a3a;
+    --run: #5b8ef0; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 40px; display: grid; gap: 12px; }
+main > *, .two > * { min-width: 0; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 4px 16px; flex-wrap: wrap; }
+h1 { font-size: 20px; margin: 0; display: flex; align-items: center; gap: 8px; }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+h2 small { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
+.icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; vertical-align: -2px; }
+h1 .icon { width: 20px; height: 20px; }
+.muted { color: var(--muted); font-size: 12px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+.two { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+@media (max-width: 860px) { .two { grid-template-columns: 1fr; } }
+.notice { display: flex; gap: 8px; align-items: center; }
+[hidden] { display: none !important; }
+.phases { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.st { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.c-good { color: var(--good); } .c-warning { color: var(--warning); } .c-serious { color: var(--serious); }
+.c-critical { color: var(--critical); } .c-neutral { color: var(--neutral); } .c-run { color: var(--run); }
+.b-good { background: var(--good); } .b-warning { background: var(--warning); } .b-serious { background: var(--serious); }
+.b-critical { background: var(--critical); } .b-neutral { background: var(--neutral); } .b-run { background: var(--run); }
+.b-empty { background: var(--empty); }
+.b-partial { background: color-mix(in srgb, var(--good) 45%, var(--empty)); }
+.hero { font-size: 40px; font-weight: 600; line-height: 1.1; }
+.kpis { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+.kpis b { display: block; font-size: 22px; font-weight: 600; }
+.bar { display: flex; gap: 2px; height: 10px; border-radius: 4px; overflow: hidden; margin: 10px 0; }
+.bar span { min-width: 2px; }
+.bar.small { height: 8px; margin: 6px 0 0; min-width: 80px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.cells { display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: 10px; }
+.cells span { width: 14px; height: 14px; border-radius: 3px; }
+.scroll { max-height: 440px; overflow: auto; }
+.wide { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 6px 10px 6px 0; border-top: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; }
+.scroll th { position: sticky; top: 0; background: var(--panel); }
+.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.id { white-space: nowrap; }
+.text { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3zM12 10v4M12 17v.01"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+</svg>
+<main>
+  <header>
+    <h1><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span id="title">SecLab</span></h1>
+    <div class="muted"><span id="live">Connecting</span></div>
+  </header>
+  <div class="panel notice" id="notice" role="status" hidden></div>
+
+  <section class="panel">
+    <h2>Scan <small id="runinfo"></small></h2>
+    <div class="phases" id="phases"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Coverage <small id="covinfo"></small></h2>
+    <div id="coverage"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Apps</h2>
+    <div class="wide"><table id="apps"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Batches <small id="batchinfo"></small></h2>
+    <div class="cells" id="cells"></div>
+    <div class="legend">
+      <span><i class="b-empty"></i>pending</span><span><i class="b-partial"></i>partly done</span>
+      <span><i class="b-run"></i>running</span><span><i class="b-good"></i>done</span><span><i class="b-critical"></i>failed</span>
+    </div>
+  </section>
+
+  <div class="two">
+    <section class="panel"><h2>Running now</h2><div class="scroll"><table id="running"></table></div></section>
+    <section class="panel"><h2>Stage progress</h2><div class="wide"><table id="stages"></table></div></section>
+  </div>
+
+  <section class="panel" id="failedpanel" hidden><h2>Failed batches</h2><div class="scroll"><table id="failed"></table></div></section>
+
+  <section class="panel">
+    <h2>What blocks coverage <small id="blockedinfo"></small></h2>
+    <div class="scroll"><table id="blocked"></table></div>
+  </section>
+
+  <div class="two">
+    <section class="panel"><h2>Failing checks <small id="failinfo"></small></h2><div class="scroll"><table id="fails"></table></div></section>
+    <section class="panel"><h2>Latest results <small id="recentinfo"></small></h2><div class="scroll"><table id="recent"></table></div></section>
+  </div>
+
+  <section class="panel">
+    <h2>Token usage</h2>
+    <p class="muted" id="tokenmissing" hidden></p>
+    <div id="tokens">
+      <div class="kpis" id="tokenkpis" style="margin-bottom:14px"></div>
+      <div class="two">
+        <div class="wide"><table id="tokenstages"></table></div>
+        <div class="wide"><table id="tokenprojection"></table></div>
+      </div>
+      <div class="wide" style="margin-top:14px"><table id="tokenapps"></table></div>
+      <p class="muted">Totals include cache reads and writes. The orchestrator is every main session that started a batch
+        agent, including anything else done in it. Projected tokens are the average finished run of a stage (this pass when
+        there is one) times the stages not started yet.</p>
+    </div>
+  </section>
+
+  <section class="panel" id="tokenbatchpanel">
+    <h2>Tokens per batch <small id="tokenbatchinfo"></small></h2>
+    <div class="scroll"><table id="tokenbatches"></table></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const num = n => n == null ? "-" : Number(n).toLocaleString();
+const pct = n => (n ?? 0).toFixed(2) + "%";
+const short = n => n == null ? "-" : n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
+  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+const time = s => s ? new Date(s).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "-";
+const dur = s => s == null ? "-" : s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + s % 60 + "s"
+  : Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+const plural = (n, word) => `${num(n)} ${word}${n === 1 ? "" : "s"}`;
+
+// Writing only what changed keeps scroll positions and tooltips alive between polls.
+const shown = {};
+const put = (id, html) => { if (shown[id] !== html) { shown[id] = html; $(id).innerHTML = html; } };
+
+const LOOK = {
+  pass: ["good", "check", "pass"], fail: ["critical", "cross", "fail"], blocked: ["warning", "lock", "blocked"],
+  error: ["serious", "alert", "error"], not_applicable: ["neutral", "minus", "not applicable"],
+  done: ["good", "check", "done"], running: ["run", "play", "running"], pending: ["neutral", "clock", "pending"],
+  failed: ["critical", "cross", "failed"], skipped: ["neutral", "minus", "skipped"],
+};
+const status = (s, label) => {
+  const [color, icon, text] = LOOK[s] || ["neutral", "minus", s];
+  return `<span class="st"><svg class="icon c-${color}" aria-hidden="true"><use href="#i-${icon}"/></svg>${esc(label ?? text)}</span>`;
+};
+const SEVERITY = {critical: "critical", high: "critical", medium: "warning", low: "neutral", info: "neutral"};
+const severity = s => `<span class="st"><svg class="icon c-${SEVERITY[s] || "neutral"}" aria-hidden="true"><use href="#i-alert"/></svg>${esc(s || "-")}</span>`;
+const table = (heads, rows, none) =>
+  `<tr>${heads.map(h => h[0] === "#" ? `<th class="n">${esc(h.slice(1))}</th>` : `<th>${esc(h)}</th>`).join("")}</tr>` +
+  (rows.length ? rows.join("") : `<tr><td colspan="${heads.length}" class="muted">${esc(none)}</td></tr>`);
+const n = v => `<td class="n">${v}</td>`;
+const bar = (parts, total, small) => `<div class="bar${small ? " small" : ""}">${parts.filter(p => p[1]).map(([color, value, label]) =>
+  `<span class="b-${color}" style="flex:${value / (total || 1)}" title="${esc(label)}: ${num(value)}"></span>`).join("") ||
+  '<span class="b-empty" style="flex:1"></span>'}</div>`;
+
+const STATES = [["good", "current", "current"], ["warning", "retry", "retry (blocked or error)"],
+  ["serious", "stale", "stale"], ["empty", "missing", "missing"]];
+const STATUSES = ["pass", "fail", "not_applicable", "blocked", "error"];
+const STAGES = ["harness", "static", "author", "execute"];
+
+function renderRun(d) {
+  $("title").textContent = `SecLab: ${d.project}`;
+  const r = d.run || {};
+  put("runinfo", r.id ? esc([r.id, r.mode, r.status, "started " + time(r.started_at)].filter(Boolean).join(", ")) : "");
+  put("phases", r.id ? r.phases.map(p => status(p.status, `${p.name}: ${p.status}`)).join("")
+    : '<span class="muted">No scan run yet. Start one with /seclab:scan.</span>');
+}
+
+function renderCoverage(c) {
+  if (!c) { put("covinfo", ""); put("coverage", '<span class="muted">No coverage data yet.</span>'); put("apps", "");
+    put("blocked", ""); put("blockedinfo", ""); return; }
+  put("covinfo", `${num(c.covered_cells)} of ${num(c.total_cells)} cells, ${plural(c.surfaces, "surface")}`);
+  const counts = {...c.by_status, ...c.retry_by_status};
+  put("coverage", `<div class="hero">${pct(c.percent)}</div>` +
+    bar(STATES.map(([color, k, label]) => [color, c.by_state[k], label]), c.total_cells) +
+    `<div class="legend" style="margin-bottom:14px">${STATES.map(([color, k, label]) =>
+      `<span><i class="b-${color}"></i>${label} ${num(c.by_state[k])}</span>`).join("")}</div>` +
+    `<div class="kpis">${STATUSES.map(s => `<div><b>${num(counts[s])}</b>${status(s)}</div>`).join("")}</div>` +
+    `<p class="muted" style="margin:12px 0 0">Blocked and error cells are not covered: they are the retry cells.</p>`);
+  put("blockedinfo", `${plural(counts.blocked || 0, "blocked cell")}, top ${c.blocked.length} of ${plural(c.blocked_groups, "reason")}`);
+  put("blocked", table(["#Cells", "Reason", "Apps"], c.blocked.map(g =>
+    `<tr>${n(num(g.count))}<td class="text">${esc(g.reason)}${g.example && g.example !== g.reason
+      ? `<div class="muted">Example: ${esc(g.example)}</div>` : ""}</td><td>${esc(g.apps.join(", "))}</td></tr>`), "Nothing is blocked"));
+}
+
+function renderApps(d) {
+  if (!d.coverage) return;
+  const batches = (d.batches || {}).apps || {};
+  put("apps", table(["App", "Coverage", "#Cells", "#Missing", "#Stale", "#Pass", "#Fail", "#Blocked", "#Error", "#N/A", "#Batches done"],
+    Object.entries(d.coverage.apps).map(([name, a]) => {
+      const s = a.statuses, b = batches[name];
+      return `<tr><td>${esc(name)}</td><td>${pct(a.percent)}${bar(STATES.map(([color, k, label]) => [color, a.states[k], label]), a.total, true)}</td>` +
+        [`${num(a.covered)} / ${num(a.total)}`, num(a.states.missing || 0), num(a.states.stale || 0), num(s.pass || 0), num(s.fail || 0),
+          num(s.blocked || 0), num(s.error || 0), num(s.not_applicable || 0), b ? `${b.batches_done} / ${b.batches}` : "-"].map(n).join("") + "</tr>";
+    }), "No surfaces mapped yet"));
+}
+
+function batchColor(b) {
+  const s = Object.values(b.stages);
+  return s.includes("failed") ? "critical" : s.includes("running") ? "run" : b.done ? "good" : s.includes("done") ? "partial" : "empty";
+}
+
+function renderBatches(b) {
+  b = b || {rows: [], running: [], failed: [], stages: {}, total: 0, done: 0};
+  put("batchinfo", b.total ? `${num(b.done)} of ${num(b.total)} done, generation ${esc(b.generation ?? 1)}, created ${time(b.created_at)}` : "none created yet");
+  put("cells", b.rows.map(r => `<span class="b-${batchColor(r)}" title="${esc(`${r.id} (${r.app}, ${r.cells} cells) ` +
+    Object.entries(r.stages).map(([k, v]) => `${k}: ${v}`).join(", "))}"></span>`).join(""));
+  put("running", table(["Batch", "Stage", "Surfaces", "#For"], b.running.map(r =>
+    `<tr><td class="mono">${esc(r.batch)}<div class="muted">${esc(r.app)}</div></td><td>${status("running", r.stage)}</td><td class="mono">${
+      r.surfaces.map(esc).join("<br>")}${r.surface_count > r.surfaces.length ? `<div class="muted">and ${r.surface_count - r.surfaces.length} more</div>` : ""
+    }</td>${n(dur(r.seconds))}</tr>`), "Nothing is running"));
+  put("stages", table(["Stage", "#Done", "#Running", "#Pending", "#Failed", "Progress"], STAGES.filter(s => b.stages[s]).map(s => {
+    const x = b.stages[s], total = Object.values(x).reduce((p, q) => p + q, 0);
+    return `<tr><td>${s}</td>${["done", "running", "pending", "failed"].map(k => n(num(x[k] || 0))).join("")}<td>${
+      bar([["good", x.done, "done"], ["run", x.running, "running"], ["critical", x.failed, "failed"], ["empty", x.pending, "pending"]], total, true)}</td></tr>`;
+  }), "No batches yet"));
+  $("failedpanel").hidden = !b.failed.length;
+  put("failed", table(["Batch", "App", "Stage", "Note"], b.failed.map(f =>
+    `<tr><td class="mono">${esc(f.batch)}</td><td>${esc(f.app)}</td><td>${status("failed", f.stage)}</td><td class="text">${esc(f.note || "-")}</td></tr>`), ""));
+}
+
+function renderResults(r) {
+  r = r || {cells: 0, statuses: {}, fails: [], recent: []};
+  put("failinfo", `${num(r.fails.length)} in this run`);
+  put("fails", table(["Severity", "Check", "Surface and summary"], r.fails.map(f =>
+    `<tr><td>${severity(f.severity)}</td><td class="mono id">${esc(f.check)}</td><td><div class="mono">${esc(f.surface)}</div><div class="muted text">${
+      esc(f.summary)}</div></td></tr>`), "No failing checks in this run"));
+  put("recentinfo", `${plural(r.cells, "cell")} recorded in this run`);
+  put("recent", table(["Time", "Status", "Check", "Surface and summary"], r.recent.map(x =>
+    `<tr><td class="n">${esc(time(x.at))}</td><td>${status(x.status)}</td><td class="mono id">${esc(x.check)}</td><td><div class="mono">${
+      esc(x.surface)}</div><div class="muted text">${esc(x.summary)}</div></td></tr>`), "No results yet"));
+}
+
+function renderTokens(t) {
+  const ok = !!(t && t.available);
+  $("tokens").hidden = $("tokenbatchpanel").hidden = !ok;
+  $("tokenmissing").hidden = ok;
+  if (!ok) { $("tokenmissing").textContent = (t && t.reason) || "No token data yet."; return; }
+  put("tokenkpis", [["Scan total", t.scan_total], ["Agents", t.agents.total], ["Orchestrator", t.orchestrator.total],
+    ["This pass", t.passes.current.total], ["Earlier passes", t.passes.earlier.total], ["Output", t.output],
+    ["Projected left", t.projected]].map(([label, v]) =>
+      `<div><b title="${num(v)}">${short(v)}</b><span class="muted">${label}</span></div>`).join("") +
+    `<div><b>${num(t.runs)}</b><span class="muted">Agent runs (${t.running} running)</span></div>`);
+  put("tokenstages", table(["Stage", "#Runs", "#Total", "#Average run", "#Output", "#Cache read"], STAGES.filter(s => t.by_stage[s]).map(s => {
+    const x = t.by_stage[s];
+    return `<tr><td>${s}</td>${[num(x.runs), short(x.tokens.total), short(x.average), short(x.tokens.output), short(x.tokens.cache_read)].map(n).join("")}</tr>`;
+  }), "No agent runs yet"));
+  put("tokenprojection", table(["Stage left", "#Pending", "#Average run", "#Projected"], STAGES.filter(s => t.projection[s]).map(s => {
+    const p = t.projection[s];
+    return `<tr><td>${s}</td>${n(num(p.pending))}${n(p.average == null ? "no finished run" : short(p.average))}${n(short(p.projected))}</tr>`;
+  }), "No stages left to start"));
+  put("tokenapps", table(["App", "#Total", "#Output", "#Cache read"], Object.entries(t.by_app).sort((a, b) => b[1].total - a[1].total)
+    .map(([a, k]) => `<tr><td>${esc(a)}</td>${[k.total, k.output, k.cache_read].map(v => n(short(v))).join("")}</tr>`), "No agent runs yet"));
+  put("tokenbatchinfo", t.batches.length < t.batch_count ? `largest ${t.batches.length} of ${num(t.batch_count)}` : num(t.batch_count));
+  put("tokenbatches", table(["Batch", "Pass", "App", "#Runs", "#Static", "#Author", "#Execute", "#Total", "#Output"], t.batches.map(b =>
+    `<tr><td><span class="mono">${esc(b.batch)}</span>${b.running ? " " + status("running") : ""}</td><td>${b.pass === "current" ? "this pass" : "earlier"}</td><td>${
+      esc(b.app || "-")}</td>${[num(b.runs), short(b.stages.static), short(b.stages.author), short(b.stages.execute), `<b>${short(b.total)}</b>`, short(b.output)].map(n).join("")}</tr>`),
+    "No agent runs yet"));
+}
+
+function notice(text) {
+  $("notice").hidden = !text;
+  put("notice", text ? `<svg class="icon c-warning" aria-hidden="true"><use href="#i-alert"/></svg><span>${esc(text)}</span>` : "");
+}
+
+async function tick() {
+  try {
+    const res = await fetch("/api/state", {cache: "no-store"});
+    if (!res.ok) throw new Error(res.status);
+    const d = await res.json();
+    renderRun(d); renderCoverage(d.coverage); renderApps(d); renderBatches(d.batches); renderResults(d.results); renderTokens(d.tokens);
+    $("live").textContent = "Live, updated " + new Date(d.generated_at).toLocaleTimeString();
+    notice(d.stale.length ? `Showing the last good data for: ${d.stale.join(", ")}` : "");
+  } catch (e) {
+    notice("The dashboard server is not answering. This page shows the last data it received.");
+  }
+  setTimeout(tick, 3000);
+}
+tick();
+</script>
+</body>
+</html>
