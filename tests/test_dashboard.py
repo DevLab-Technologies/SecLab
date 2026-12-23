@@ -5,6 +5,7 @@ import re
 import socket
 import sys
 import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -140,13 +141,41 @@ class State(DashboardBase):
         for secret in secrets:
             self.assertNotIn(secret, served)
 
+    def test_redacts_labelled_and_bare_secrets(self):
+        for text, secret in (
+                ("CLIENT_SECRET=foo", "foo"), (".env exposes DB_PASSWORD=foo", "foo"), ("userPassword=foo", "foo"),
+                ("accessToken=foo", "foo"), ("AWS_SECRET_ACCESS_KEY=foo", "foo"), ("new_password: hunter2", "hunter2"),
+                ("login with password: correcthorse failed", "correcthorse"), ("api_key: abcdefghijkl", "abcdefghijkl"),
+                ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+                ('{"Authorization": "Bearer abcdef"}', "abcdef"),
+                ("Cookie: theme=dark; session=abc got 200", "abc"), ("password='two words'", "words"),
+                ("key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY leaked", "K7MDENG"),
+                ("found aB3-dE5_gH7-jK9_mN1-pQ3 in the page", "gH7")):
+            out = server.scrub(text)
+            self.assertNotIn(secret, out, text)
+            self.assertIn("[redacted]", out, text)
+
+    def test_long_text_is_cut_before_redaction(self):
+        began = time.monotonic()
+        for text in ("a" * 200_000, "a." * 100_000, "x_" * 100_000, "a-" * 100_000):
+            server.scrub(text)
+            server.scrub_id(text)
+        self.assertLess(time.monotonic() - began, 5)
+        # A secret at the cut is dropped, not shown in half.
+        filler = "word " * ((server.SCRUB_LIMIT - 10) // 5)
+        with unittest.mock.patch.object(server, "TEXT_LIMIT", 10 ** 6):
+            self.assertNotIn("sk_live", server.scrub(filler + "sk_live_abcdefghij0123456789"))
+
     def test_redaction_keeps_ordinary_text(self):
         for text in ("Deferred on 2026-12-22 until 14:00, see test_AUTHZ_04_reads_other_users_order",
                      "admin.qaTools.getMizaCalendarStatus on 127.0.0.1:5001 returned HTTP 401",
                      "needs SECLAB_INVESTOR_A_INSTALL_ID; token was rejected (401)",
                      "apps/backend/devops/helm/values-stage.yaml:209 (qa-tools.service.ts:1234-1250)",
                      "sent as a bearer credential; reset token (auth.service.ts:120) expires (2026-12-22)",
-                     "link-local metadata (169.254.169.254) is refused"):
+                     "link-local metadata (169.254.169.254) is refused",
+                     "the mapping: 12 of 14, takes no password: it only reads the session",
+                     ".seclab/runs/20261222T122236Z/static-notes/b001",
+                     "src/App2/UserControllerV2/getOrder is public"):
             self.assertEqual(server.scrub(text), text)
         self.assertEqual(server.scrub("on 2026-12-22 0551234567"), "on 2026-12-22 [redacted]")
 
@@ -253,6 +282,14 @@ class Tokens(DashboardBase):
                   .replace("<id>", "x-brain-api").replace("<stage>", "execute"))
         self.assertEqual(server.ASSIGNMENT.search(prompt).groups(), ("R1", "x-brain-api", "execute"))
 
+    def test_app_names_and_paths_with_spaces(self):
+        at = "2026-12-23T10:30:00.000Z"
+        self.agent("a", "h-my app", "harness", at, [self.message("m1", at, (1, 1, 1, 1))])
+        t = self.build()
+        self.assertEqual((t["agents"]["total"], list(t["by_app"])), (4, ["my app"]))
+        prompt = "Work on SecLab assignment My App/b.json (run R1, batch x-a & b, stage execute). Read"
+        self.assertEqual(server.ASSIGNMENT.search(prompt).groups(), ("R1", "x-a & b", "execute"))
+
 
 class Server(DashboardBase):
     def serve(self, port=0):
@@ -298,10 +335,31 @@ class Server(DashboardBase):
             with unittest.mock.patch.object(server, "LAST_PORT", port), self.assertRaises(OSError):
                 server.bind(self.dashboard, port)
 
+    def test_does_not_take_a_port_from_a_server_on_all_addresses(self):
+        with socket.socket() as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            busy.bind(("0.0.0.0", 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            with unittest.mock.patch.object(server, "LAST_PORT", port + 20):
+                self.assertGreater(self.serve(port)[1], port)
+
     def test_finds_a_running_dashboard_of_the_same_project_only(self):
         _, port = self.serve()
-        self.assertEqual(server.find_running(self.root.resolve(), port), f"http://127.0.0.1:{port}")
-        self.assertIsNone(server.find_running(self.side.resolve(), port))
+        url = f"http://127.0.0.1:{port}"
+        self.assertEqual(server.find_running(self.root.resolve(), port), (url, []))
+        self.assertEqual(server.find_running(self.side.resolve(), port), (None, []))
+
+    def test_a_dashboard_of_another_version_is_not_reused(self):
+        _, port = self.serve()
+        health = json.loads(self.get(port, "/api/health")[1])
+        self.assertEqual(health["build"], server.BUILD_ID)
+        with unittest.mock.patch.object(server.Handler, "_send_json", lambda h, data: h._send(
+                json.dumps({**data, "build": "0.0.1 /old"}).encode(), "application/json")):
+            url, outdated = server.find_running(self.root.resolve(), port)
+        self.assertIsNone(url)
+        self.assertEqual(len(outdated), 1)
+        self.assertIn(f":{port} (process ", outdated[0])
 
 
 if __name__ == "__main__":

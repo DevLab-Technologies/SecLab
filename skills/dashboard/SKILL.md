@@ -11,7 +11,7 @@ Read-only: the dashboard never writes to `.seclab/`, listens on 127.0.0.1 only a
 `DASHBOARD` = `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dashboard/server.py" --root .`
 
 1. `SECLAB status`. If `initialized` is false, tell the user to run `/seclab:init` and stop.
-2. `DASHBOARD --check`. If it prints a URL, a dashboard for this project is already running: do not start another one, go to step 4 with that URL. (Exit code 1 means none is running. Another project's dashboard does not count.)
+2. `DASHBOARD --check`. If it prints a URL, a dashboard for this project is already running: do not start another one, go to step 4 with that URL. (Exit code 1 means none is running. Another project's dashboard does not count.) If it reports another version of this dashboard, that server was started before a plugin update and shows outdated numbers: stop it if this session started it, otherwise give the user its URL and process id and ask them to stop it. Then continue with step 3.
 3. Start it:
    - **Desktop app with a browser pane:** in `.claude/launch.json`, add the entry below to `configurations` (create the file as `{"version": "0.0.1", "configurations": []}` if it does not exist). If a `seclab-dashboard` entry exists, update it: the script path changes with every plugin version. Leave the other entries alone. Then start `seclab-dashboard` with the preview tool.
 

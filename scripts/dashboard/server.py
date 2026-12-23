@@ -22,6 +22,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
 import threading
 from collections import Counter
@@ -39,39 +40,71 @@ DEFAULT_PORT = 5190
 LAST_PORT = 5199
 PAGE = Path(__file__).with_name("index.html")
 
+
+def _build_id() -> str:
+    """Identifies the code this process runs: the plugin version and folder.
+    Read once at import, so a server that outlives an update keeps its old id."""
+    root = Path(__file__).resolve().parents[2]
+    try:
+        version = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        version = "unknown"
+    return f"{version} {root}"
+
+
+BUILD_ID = _build_id()
+
 SEVERITY_RANK = {s: i for i, s in enumerate(seclab.SEVERITIES)}
 UNCOVERED = ("blocked", "error")
 RECENT_LIMIT = 20
 BLOCKED_GROUPS = 15
 BATCH_ROWS = 400
 TEXT_LIMIT = 400
+SCRUB_LIMIT = 4000
 
 
 # ------------------------------------------------------------------- redaction
 
 REDACTED = "[redacted]"
 
+# Every repetition that can start anywhere in a word is bounded, so the time
+# needed grows with the length of the text and not with its square.
+
 # Shapes that are never legitimate in a status page, whatever the field.
 _CREDENTIALS = [(re.compile(p, flags), repl) for p, flags, repl in (
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S, REDACTED),
+    (r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)", re.S, REDACTED),
     (r"\beyJ[\w-]+(?:\.[\w-]*){0,4}", 0, REDACTED),
     (r"(?<=://)[^\s/@]+@", 0, REDACTED + "@"),
-    (r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+", 0, REDACTED),
+    (r"[\w.+%-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+", 0, REDACTED),
     (r"\b(?:sk|pk|rk|whsec|gh[pousr]|github_pat|glpat|xox[a-z]|shp[a-z]{2})[_-][\w-]{10,}|\bnpm_\w{30,}", 0, REDACTED),
     (r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bAIza[\w-]{20,}", 0, REDACTED),
 )]
-_SECRET_WORD = (r"(?:pass(?:word|wd|code|phrase)|pwd|secret|(?:\w+[_-])?token|api[_-]?key|authorization|"
-                r"cookie|session[_-]?id|signature|otp|pin)")
+# Names of secrets, alone or at the end of a longer name such as DB_PASSWORD,
+# accessToken or x-api-key. The short ones must be a word of their own, or
+# "mapping" would count as a pin.
+_SECRET_NAME = (r"(?:(?<![\w-])[\w-]{0,80}?(?:pass(?:word|wd|code|phrase)|secret|token|"
+                r"(?:api|access|private|secret|encryption|signing)[_-]?key|authorization|cookie|"
+                r"session[_-]?id|signature)|(?<![A-Za-z0-9])(?:pwd|otp|pin))")
+_QUOTED = r"\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|`[^`]*(?:`|$)"
+# Words that continue a sentence after "takes no password:" and are no secret.
+_PROSE = (r"(?:an?|the|this|that|these|it|its|is|are|was|no|not|none|null|only|with|without|and|or|but|so|in|on|at|by|"
+          r"for|from|to|all|any|every|each|both|when|if)(?=[\s,;]|$)")
 # Free text only: these would mangle identifiers such as endpoint names.
 _FREE_TEXT = [(re.compile(p, re.I), repl) for p, repl in (
+    (r"(authorization[\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic|digest|token)\s+)?)[^\s\"',;)]+", r"\1" + REDACTED),
+    (r"(cookie[\"']?\s*:\s*[\"']?)[\w.-]+=[^\s;,\"']*(?:;\s*[\w.-]+(?:=[^\s;,\"']*)?)*", r"\1" + REDACTED),
     (r"\b(bearer|basic)\s+(?=[\w.~+/=-]*\d|[\w.~+/=-]{20})[\w.~+/=-]{8,}", r"\1 " + REDACTED),
-    (r"\b(" + _SECRET_WORD + r")([\"']?\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;)]+)", r"\1\2" + REDACTED),
-    (r"\b(" + _SECRET_WORD + r")([\"']?\s*:\s*|\s+(?:is\s+|was\s+)?)"
-     r"(?:\"[^\"]+\"|'[^']+'|`[^`]+`|(?![(\[])(?=[^\s,;)]*\d)[^\s,;)]{4,})", r"\1\2" + REDACTED),
+    # name=value and name: value hide any value, "the token is x" only one with a digit.
+    (r"(" + _SECRET_NAME + r")([\"']?\s*[=:]\s*)"
+     r"(?!(?:(?:bearer|basic|digest|token)\s+)?\[redacted\]|" + _PROSE + r")"
+     r"(?:" + _QUOTED + r"|[^\s,;)]+)", r"\1\2" + REDACTED),
+    (r"(" + _SECRET_NAME + r")(\s+(?:is\s+|was\s+)?)"
+     r"(?:" + _QUOTED + r"|(?![(\[])(?=[^\s,;)]*\d)[^\s,;)]{4,})", r"\1\2" + REDACTED),
     (r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", REDACTED),
     (r"\b[0-9a-f]{32,}\b", REDACTED),
 )]
-_LONG_WORD = re.compile(r"[\w+=~-]{20,}")
+_LONG_WORD = re.compile(r"[\w+/=~-]{20,}")
+_WORD_PIECE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 _PHONE = re.compile(r"(?<![\w.])(?:\+|00)?\(?\d(?:[\s().-]{0,2}\d){7,14}(?!\w)")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?!\d)")
 _IPV4 = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
@@ -94,12 +127,19 @@ def _phone(m: "re.Match[str]") -> str:
 
 
 def _long_word(m: "re.Match[str]") -> str:
-    """Random-looking strings mix letters and digits in one long segment;
-    snake_case and kebab-case names are made of short ones."""
-    for part in re.split(r"[_-]", m.group()):
-        if len(part) >= 16 and re.search(r"\d", part) and re.search(r"[A-Za-z]", part):
-            return REDACTED
-    return m.group()
+    """Redact random-looking strings. Paths and snake_case, kebab-case or
+    camelCase names consist of words; in a random key the kind of character
+    changes every few letters."""
+    text = m.group()
+    for name in text.split("/"):
+        for part in re.split(r"[_-]", name) if len(name) >= 20 else ():
+            if len(part) >= 16 and re.search(r"\d", part) and re.search(r"[A-Za-z]", part):
+                return REDACTED
+    pieces = _WORD_PIECE.findall(text)
+    mixed = all(re.search(kind, text) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
+    if mixed and sum(map(len, pieces)) < 3.3 * len(pieces):
+        return REDACTED
+    return text
 
 
 def scrub_id(value: Any) -> Optional[str]:
@@ -118,6 +158,9 @@ def scrub(text: Optional[str]) -> Optional[str]:
     Shortening comes last so that a cut can never hide half a secret."""
     if text is None:
         return None
+    if len(text) > SCRUB_LIMIT:
+        # Drop the word at the cut: half a secret may no longer look like one.
+        text = re.sub(r"\S+\Z", "", text[:SCRUB_LIMIT]) + "..."
     text = scrub_id(text) or ""
     for pattern, repl in _FREE_TEXT:
         text = pattern.sub(repl, text)
@@ -255,7 +298,7 @@ class Results(JsonLines):
 # assignment sentence of the first prompt are kept; nothing else is stored,
 # logged or served.
 
-ASSIGNMENT = re.compile(r"SecLab assignment \S+ \(run ([^\s,]+), batch ([\w.-]+), stage (\w+)\)")
+ASSIGNMENT = re.compile(r"SecLab assignment [^\n]{1,1000}? \(run ([^\s,]+), batch ([^\n]{1,200}?), stage (\w+)\)")
 USAGE_FIELDS = (("input", "input_tokens"), ("cache_write", "cache_creation_input_tokens"),
                 ("cache_read", "cache_read_input_tokens"), ("output", "output_tokens"))
 
@@ -664,7 +707,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             self._send_json(self.server.dashboard.state())
         elif path == "/api/health":
-            self._send_json({"app": APP_ID, "root": str(self.server.dashboard.ws.root)})
+            self._send_json({"app": APP_ID, "root": str(self.server.dashboard.ws.root),
+                             "build": BUILD_ID, "pid": os.getpid()})
         else:
             self.send_error(404)
 
@@ -703,9 +747,24 @@ class DashboardServer(ThreadingHTTPServer):
         super().__init__((host, port), Handler)
 
 
+def port_answers(port: int) -> bool:
+    """Whether something accepts connections on this port. Binding alone does
+    not tell: macOS lets 127.0.0.1 be bound next to a server listening on all
+    addresses, which would then lose its local traffic."""
+    try:
+        with socket.create_connection((HOST, port), timeout=1):
+            return True
+    except socket.timeout:
+        return True  # held by something that is too busy to accept
+    except OSError:
+        return False
+
+
 def bind(dashboard: Dashboard, port: int) -> DashboardServer:
     """Listen on `port`, or on the next free one up to LAST_PORT."""
     for candidate in range(port, max(port, LAST_PORT) + 1):
+        if candidate and port_answers(candidate):
+            continue
         try:
             return DashboardServer(dashboard, candidate)
         except OSError as exc:
@@ -714,8 +773,10 @@ def bind(dashboard: Dashboard, port: int) -> DashboardServer:
     raise OSError(errno.EADDRINUSE, f"no free port from {port} to {max(port, LAST_PORT)}")
 
 
-def find_running(root: Path, port: int) -> Optional[str]:
-    """URL of a dashboard that already serves this project."""
+def find_running(root: Path, port: int) -> Tuple[Optional[str], List[str]]:
+    """The URL of a dashboard that serves this project with this code, and
+    descriptions of those that still run another version of it."""
+    outdated = []
     for candidate in sorted({port, *range(DEFAULT_PORT, LAST_PORT + 1)}):
         conn = http.client.HTTPConnection(HOST, candidate, timeout=1)
         try:
@@ -726,8 +787,11 @@ def find_running(root: Path, port: int) -> Optional[str]:
         finally:
             conn.close()
         if isinstance(health, dict) and health.get("app") == APP_ID and health.get("root") == str(root):
-            return f"http://{HOST}:{candidate}"
-    return None
+            url = f"http://{HOST}:{candidate}"
+            if health.get("build") == BUILD_ID:
+                return url, outdated
+            outdated.append(f"{url} (process {health.get('pid') or 'unknown'})")
+    return None, outdated
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -739,7 +803,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="print the URL if this project's dashboard is running (exit 0), else exit 1")
     args = parser.parse_args(argv)
     dashboard = Dashboard(Path(args.root))
-    running = find_running(dashboard.ws.root, args.port)
+    running, outdated = find_running(dashboard.ws.root, args.port)
+    for other in outdated:
+        print(f"Another version of this dashboard runs on {other}; stop it.", file=sys.stderr)
     if args.check:
         print(running or "not running")
         return 0 if running else 1
