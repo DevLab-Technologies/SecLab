@@ -41,7 +41,7 @@ In the project you want to test:
 | `/seclab:scan` | Runs or resumes a scan: snapshot, inventory, static analysis and audit, author tests, execute, findings, report |
 | `/seclab:scan full --new` | Abandons an active run and does a full scan |
 | `/seclab:status` | Coverage, gaps, open findings, active run, changes since the last scan |
-| `/seclab:dashboard` | Opens a live, read-only status page for the scan: coverage, running batches, failures, blockers and token usage |
+| `/seclab:dashboard` | Opens a live, read-only status page for the scan: issues per severity with their details, coverage, running batches, failures, blockers and token usage |
 | `/seclab:report` | Regenerates the report; `accept <id> <reason>`, `explain <id>` |
 
 Test-account credentials are read from environment variables named in the config; values are never written to disk by SecLab.
@@ -92,10 +92,14 @@ Set `max_parallel_execute` to 1 if the app allows one session per account or tes
 
 While a scan runs, `/seclab:dashboard` shows live progress in the browser. The page refreshes every 3 seconds and shows:
 
+- open issues per severity, the change since the last scan, and the open issues after each scan; failures of a running scan are included as soon as they are recorded
+- a list of all issues with filters for severity, status, app and text
 - run phases, batch stages, running and failed batches of the current batch generation
 - overall coverage, with the same numbers as `seclab.py coverage`, and a breakdown per app
-- blocked cells grouped by reason, failing checks by severity, and the latest results
+- blocked cells grouped by reason, and the latest results
 - token usage of the scan per pass, stage, app and batch, and a projection for the stages still pending
+
+A click on an issue opens its details: what was found, how to reproduce it (with the recorded test), the recommended fix, evidence, source files and history. Agents record the steps for each issue they find; for an issue without its own steps the page shows the general ones of the check from `catalog/guidance.json`, and says so.
 
 It can also be started by hand from the project root:
 
@@ -159,6 +163,7 @@ python3 -m unittest discover -s tests
 ## Extending
 
 - Add checks: append to `catalog/checks.json` and bump `version` (re-plans affected cells), or add project-specific ones in `.seclab/checks.local.json`.
+- Describe how to reproduce and fix a check's failures: edit `catalog/guidance.json` (no version bump needed); a check in `.seclab/checks.local.json` has its own `reproduce` and `fix` lists.
 - Route static-analysis hits: give a check a `cwe` list in the catalog, or map a rule id to checks in `catalog/sast-map.json`.
 - Add a surface tag: document it in `skills/scan/references/inventory-format.md` and reference it in a check's `only_tags`.
 

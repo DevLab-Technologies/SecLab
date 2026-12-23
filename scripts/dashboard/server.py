@@ -6,7 +6,9 @@ rebuilds the state from the workspace files; parsed files are kept in memory
 and only read again when they change, so frequent polling stays cheap.
 
   /            the page
-  /api/state   everything the page shows, as JSON
+  /api/state   everything the page polls, as JSON
+  /api/issues  one row per issue; read again when the version in the state changes
+  /api/issue   ?id=<issue>: details, how to reproduce it and how to fix it
   /api/health  which project this dashboard serves (used to find a running one)
 
 Usage: server.py [--root <project root>] [--port 5190] [--check]
@@ -16,12 +18,15 @@ Python 3.9+, standard library only.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import errno
+import hashlib
 import http.client
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import threading
@@ -30,6 +35,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import seclab  # noqa: E402
@@ -59,8 +65,10 @@ UNCOVERED = ("blocked", "error")
 RECENT_LIMIT = 20
 BLOCKED_GROUPS = 15
 BATCH_ROWS = 400
+TREND_RUNS = 12
 TEXT_LIMIT = 400
 SCRUB_LIMIT = 4000
+DETAIL_LIMIT = SCRUB_LIMIT + 200  # redaction can make a text a little longer
 
 
 # ------------------------------------------------------------------- redaction
@@ -153,7 +161,7 @@ def scrub_id(value: Any) -> Optional[str]:
 
 
 @lru_cache(maxsize=50000)
-def scrub(text: Optional[str]) -> Optional[str]:
+def scrub(text: Optional[str], limit: Optional[int] = None) -> Optional[str]:
     """Redact credentials and personal data from free text, then shorten it.
     Shortening comes last so that a cut can never hide half a secret."""
     if text is None:
@@ -166,11 +174,12 @@ def scrub(text: Optional[str]) -> Optional[str]:
         text = pattern.sub(repl, text)
     text = _LONG_WORD.sub(_long_word, text)
     text = _PHONE.sub(_phone, text)
-    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 3].rstrip() + "..."
+    limit = limit or TEXT_LIMIT
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 
-def scrub_text(value: Any) -> Optional[str]:
-    return None if value is None else scrub(value if isinstance(value, str) else json.dumps(value))
+def scrub_text(value: Any, limit: Optional[int] = None) -> Optional[str]:
+    return None if value is None else scrub(value if isinstance(value, str) else json.dumps(value), limit)
 
 
 _NORMALIZE = [(re.compile(p, flags), repl) for p, flags, repl in (
@@ -515,6 +524,78 @@ class CachedWorkspace(seclab.Workspace):
     def ledger(self) -> Dict[str, Any]:
         return self.files.load(self.ledger_path, {"cells": {}})
 
+    def findings(self) -> Dict[str, Any]:
+        return self.files.load(self.findings_path, {"findings": {}})
+
+
+# ---------------------------------------------------------------------- issues
+
+ISSUE_ID = re.compile(r"F-[0-9a-f]{10}")
+_PYTEST_ID = re.compile(r"[^\s,;:]+\.py(?:::[^\s,;:]+)*")
+_FLOW_FILE = re.compile(r"[^\s,;:]+\.ya?ml")
+# Between two entries of a list written as one text: ";", or "," before a path.
+_LIST_SEPARATOR = re.compile(r"\s*;\s*|\s*,\s+(?=[^\s,;]*/)")
+
+
+def severity_counts(findings: Any) -> Dict[str, int]:
+    counts = Counter(f.get("severity") for f in findings)
+    return {s: counts[s] for s in seclab.SEVERITIES}
+
+
+def issue_trend(findings: Dict[str, Any], runs: List[Tuple[str, Any]]) -> List[Dict[str, Any]]:
+    """Open issues per severity at the end of each run, replayed from the
+    history of the findings. `runs` holds (id, start time), oldest first."""
+    if not runs:
+        return []
+    position = {run_id: i for i, (run_id, _) in enumerate(runs)}
+    started = [parse_time(at) for _, at in runs]
+
+    def run_of(event: Dict[str, Any]) -> int:
+        if event.get("run") in position:
+            return position[event["run"]]
+        at = parse_time(event.get("at"))  # accepting a risk belongs to no run
+        return max((i for i, t in enumerate(started) if at and t and t <= at), default=0)
+
+    totals = [Counter() for _ in runs]
+    opened, closed = [0] * len(runs), [0] * len(runs)
+    last = len(runs) - 1
+    for f in findings.values():
+        after: Dict[int, bool] = {}
+        for event in f.get("history") or []:
+            after[run_of(event)] = event.get("event") in ("opened", "regressed")
+        # The status decides for the newest run: a risk acceptance can be undone by hand.
+        after[last] = f["status"] in seclab.OPEN_FINDINGS
+        is_open = False
+        for i in range(len(runs)):
+            was_open, is_open = is_open, after.get(i, is_open)
+            totals[i][f.get("severity")] += is_open
+            opened[i] += is_open and not was_open
+            closed[i] += was_open and not is_open
+    return [{"run": run_id, "started_at": at, "severity": {s: totals[i][s] for s in seclab.SEVERITIES},
+             "open": sum(totals[i].values()), "opened": opened[i], "closed": closed[i]}
+            for i, (run_id, at) in enumerate(runs)][-TREND_RUNS:]
+
+
+def as_list(value: Any) -> List[str]:
+    """Evidence is recorded as a list or as one text naming several files."""
+    entries = _LIST_SEPARATOR.split(value) if isinstance(value, str) else value or []
+    return [str(e).strip() for e in entries if str(e).strip()]
+
+
+def test_commands(test_file: str, app: Optional[str], base_url: Optional[str]) -> List[str]:
+    """Shell commands that run one recorded test again, or none if the runner
+    cannot be told from the file: JavaScript projects differ too much."""
+    if _PYTEST_ID.fullmatch(test_file):
+        run = f"pytest {shlex.quote(test_file)}"
+    elif _FLOW_FILE.fullmatch(test_file):
+        run = f"maestro test {shlex.quote(test_file)}"
+    else:
+        return []
+    if not (app and base_url):
+        return [run]
+    name = re.sub(r"[^A-Z0-9]", "_", app.upper())
+    return [f"export SECLAB_BASE_URL_{name}={shlex.quote(base_url)}", run]
+
 
 class Dashboard:
     """Builds the state served to the page. Read-only."""
@@ -526,6 +607,7 @@ class Dashboard:
         self._lock = threading.Lock()
         self._results: Optional[Results] = None
         self._coverage_key: Any = None
+        self._issues_key: Any = None
         self._good: Dict[str, Any] = {}
 
     def state(self) -> Dict[str, Any]:
@@ -540,12 +622,24 @@ class Dashboard:
                 "run": run,
                 "batches": self._part("batch rows", degraded, lambda: self._batches(batches_doc), None),
                 "coverage": self._part("coverage", degraded, self._coverage, None),
+                "issues": self._issues_part(degraded)["summary"],
                 "results": self._part("results", degraded, lambda: self._run_results(run_id), None),
                 "tokens": self._part("tokens", degraded, lambda: self.tokens.build(
                     run_id, batches_doc.get("created_at"), batches), None),
             }
             state["stale"] = sorted({p.name for p in self.files.stale} | set(degraded))
             return state
+
+    def issues(self) -> Dict[str, Any]:
+        """One row per issue, with the version the state announces."""
+        with self._lock:
+            part = self._issues_part([])
+            return {"version": (part["summary"] or {}).get("version"), "rows": part["rows"]}
+
+    def issue(self, issue_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            finding = self._issues_part([])["findings"].get(issue_id)
+            return self._issue_detail(finding) if finding else None
 
     def _part(self, name: str, degraded: List[str], build: Callable[[], Any], default: Any) -> Any:
         """One section of the state. If its files are unusable right now, the
@@ -669,6 +763,86 @@ class Dashboard:
         self._good["coverage"] = result
         return result
 
+    def _issues_part(self, degraded: List[str]) -> Dict[str, Any]:
+        return self._part("issues", degraded, self._issues, {"summary": None, "rows": [], "findings": {}})
+
+    def _issues(self) -> Dict[str, Any]:
+        """The findings as the next `findings sync` would write them, so the
+        failures of a running scan show up as soon as they are recorded."""
+        inputs = (self.ws.findings_path, self.ws.ledger_path, self.ws.inventory_path,
+                  self.ws.dir / "checks.local.json")
+        for path in inputs:
+            self.files.load(path)
+        run_ids = sorted(p.parent.name for p in self.ws.runs_dir.glob("*/run.json"))
+        key = (tuple(self.files.signature(p) for p in inputs), tuple(run_ids))
+        if key == self._issues_key:
+            return self._good["issues"]
+
+        findings = copy.deepcopy(self.ws.findings().get("findings", {}))
+        synced = {fid: f["status"] for fid, f in findings.items()}
+        surfaces = self.ws.inventory().get("surfaces", {})
+        seclab.reconcile_findings(findings, surfaces, self.ws.ledger().get("cells", {}),
+                                  run_ids[-1] if run_ids else None)
+        titles = {c["id"]: c.get("title") for c in seclab.catalog_with_extras(self.ws)["checks"]}
+        rows = []
+        for fid, f in findings.items():
+            f["synced"] = synced.get(fid) == f["status"]
+            rows.append({"id": fid, "severity": f.get("severity"), "status": f["status"],
+                         "check": scrub_id(f["check"]), "title": titles.get(f["check"]),
+                         "surface": scrub_id(f["surface"]), "app": surfaces.get(f["surface"], {}).get("app"),
+                         "summary": scrub_text(f.get("summary"))})
+        rows.sort(key=lambda r: (SEVERITY_RANK.get(r["severity"], 9), r["check"], r["surface"]))
+        runs = [(i, self.files.load(self.ws.run_dir(i) / "run.json", {}).get("started_at")) for i in run_ids]
+        result = {
+            "summary": {
+                "version": hashlib.sha256(repr(key).encode()).hexdigest()[:16],
+                "open": severity_counts(f for f in findings.values() if f["status"] in seclab.OPEN_FINDINGS),
+                "by_status": dict(Counter(f["status"] for f in findings.values())),
+                "trend": issue_trend(findings, runs),
+            },
+            "rows": rows, "findings": findings,
+        }
+        self._issues_key = key
+        self._good["issues"] = result
+        return result
+
+    def _issue_detail(self, f: Dict[str, Any]) -> Dict[str, Any]:
+        surface = self.ws.inventory().get("surfaces", {}).get(f["surface"], {})
+        cell = self.ws.ledger().get("cells", {}).get(seclab.cell_key(f["surface"], f["check"])) or {}
+        check = next((c for c in seclab.catalog_with_extras(self.ws)["checks"] if c["id"] == f["check"]), {})
+        guidance = seclab.check_guidance({**check, "id": f["check"]})
+        config = self.files.load(self.ws.config_path, {})
+        base_url = next((a.get("base_url") for a in config.get("apps") or []
+                         if a.get("name") == surface.get("app")), None)
+        test_file = scrub_id(f.get("test_file"))
+        verdicts = {t.get("id"): t for t in cell.get("sast_triage") or [] if t.get("verdict") == "confirmed"}
+        hits = [h for h in self.files.load(self.ws.sast_path, {}).get("hits") or [] if h.get("id") in verdicts]
+
+        def steps(field: str) -> Dict[str, Any]:
+            own = seclab.step_list(f.get(field))
+            return {"specific": bool(own),
+                    "steps": [scrub_text(s, DETAIL_LIMIT) for s in own or guidance[field]]}
+
+        return {
+            "id": f["id"], "severity": f.get("severity"), "status": f["status"], "synced": f["synced"],
+            "check": scrub_id(f["check"]), "title": check.get("title"),
+            "refs": [*check.get("cwe", []), *check.get("refs", [])],
+            "surface": scrub_id(f["surface"]), "app": surface.get("app"),
+            "source_files": [scrub_id(p) for p in surface.get("source_files") or []],
+            "summary": scrub_text(f.get("summary"), DETAIL_LIMIT),
+            "first_seen": f.get("first_seen"), "last_seen": f.get("last_seen"),
+            "code_changed": bool(cell and surface.get("hash") and cell.get("surface_hash") != surface["hash"]),
+            "evidence": [scrub_text(e) if " " in e else scrub_id(e) for e in as_list(f.get("evidence"))],
+            "reproduce": steps("reproduce"), "fix": steps("fix"),
+            "test": {"name": test_file,
+                     "commands": test_commands(test_file, surface.get("app"), scrub_id(base_url))} if test_file else None,
+            "static_hits": [{"rule": h.get("rule"), "location": f"{scrub_id(h.get('file'))}:{h.get('line')}",
+                             "message": scrub_text(h.get("message"), DETAIL_LIMIT),
+                             "reason": scrub_text(verdicts[h["id"]].get("reason"), DETAIL_LIMIT)} for h in hits],
+            "history": [{"at": e.get("at"), "event": e.get("event"), "run": e.get("run"),
+                         "reason": scrub_text(e.get("reason"))} for e in f.get("history") or []],
+        }
+
     def _run_results(self, run_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not run_id:
             return None
@@ -677,16 +851,14 @@ class Dashboard:
             self._results = Results(path)
         self._results.update()
         latest = self._results.latest
-        fails = sorted((r for r in latest.values() if r["status"] == "fail"),
-                       key=lambda r: (SEVERITY_RANK.get(r["severity"], 9), str(r["surface"]), str(r["check"])))
         return {"cells": len(latest), "statuses": dict(Counter(str(r["status"]) for r in latest.values())),
-                "fails": [public_result(r) for r in fails],
                 "recent": [public_result(r) for r in reversed(self._results.recent)]}
 
 
 def public_result(r: Dict[str, Any]) -> Dict[str, Any]:
     return {"surface": scrub_id(r["surface"]), "check": scrub_id(r["check"]), "status": r["status"],
-            "severity": r["severity"], "summary": scrub_text(r["text"]), "at": r["at"]}
+            "severity": r["severity"], "summary": scrub_text(r["text"]), "at": r["at"],
+            "issue": seclab.finding_id(r["surface"], r["check"]) if r["status"] == "fail" else None}
 
 
 # ---------------------------------------------------------------------- server
@@ -701,11 +873,20 @@ class Handler(BaseHTTPRequestHandler):
         if host not in (HOST, "localhost"):
             self.send_error(403)
             return
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path in ("/", "/index.html"):
             self._send(PAGE.read_bytes(), "text/html; charset=utf-8")
         elif path == "/api/state":
             self._send_json(self.server.dashboard.state())
+        elif path == "/api/issues":
+            self._send_json(self.server.dashboard.issues())
+        elif path == "/api/issue":
+            issue_id = (parse_qs(query).get("id") or [""])[0]
+            issue = self.server.dashboard.issue(issue_id) if ISSUE_ID.fullmatch(issue_id) else None
+            if issue:
+                self._send_json(issue)
+            else:
+                self.send_error(404)
         elif path == "/api/health":
             self._send_json({"app": APP_ID, "root": str(self.server.dashboard.ws.root),
                              "build": BUILD_ID, "pid": os.getpid()})

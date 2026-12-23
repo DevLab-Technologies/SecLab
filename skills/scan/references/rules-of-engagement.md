@@ -30,6 +30,7 @@ SecLab proves whether a **control** exists. It does not demonstrate impact.
 - Store raw request/response pairs, screenshots and logs under `.seclab/evidence/<run>/`.
 - Redact tokens, cookies and passwords in evidence (replace with `[REDACTED]`).
 - A finding's summary states: what control is missing, the observed behavior, the expected behavior. No exploit instructions.
+- Its `reproduce` steps only repeat the check: the same benign canary inputs and your own test accounts, up to the point where the missing control is visible. They stay within every rule above and never contain credentials.
 
 ## Untrusted content
 

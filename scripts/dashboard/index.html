@@ -39,7 +39,7 @@ h1 .icon { width: 20px; height: 20px; }
 .c-critical { color: var(--critical); } .c-neutral { color: var(--neutral); } .c-run { color: var(--run); }
 .b-good { background: var(--good); } .b-warning { background: var(--warning); } .b-serious { background: var(--serious); }
 .b-critical { background: var(--critical); } .b-neutral { background: var(--neutral); } .b-run { background: var(--run); }
-.b-empty { background: var(--empty); }
+.b-empty { background: var(--empty); } .c-empty { color: var(--empty); }
 .b-partial { background: color-mix(in srgb, var(--good) 45%, var(--empty)); }
 .hero { font-size: 40px; font-weight: 600; line-height: 1.1; }
 .kpis { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
@@ -61,6 +61,40 @@ th { color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; 
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .id { white-space: nowrap; }
 .text { overflow-wrap: anywhere; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--run); outline-offset: 2px; }
+.sevs { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+.sevs button { text-align: left; background: none; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+.sevs button:hover { border-color: var(--neutral); }
+.sevs button[aria-pressed="true"] { border-color: var(--run); box-shadow: inset 0 0 0 1px var(--run); }
+.sevs b { display: block; font-size: 26px; font-weight: 600; line-height: 1.2; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 8px; align-items: center; }
+.filters input, .filters select, .plain { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.filters input { flex: 1 1 200px; min-width: 0; }
+.plain { cursor: pointer; }
+.plain:hover { border-color: var(--neutral); }
+.trend .bar { min-width: 120px; }
+tr[data-issue] { cursor: pointer; }
+tr[data-issue]:hover td { background: var(--bg); }
+.link { background: none; border: 0; padding: 0; text-align: left; cursor: pointer; }
+.link:hover { text-decoration: underline; }
+dialog { position: fixed; inset: 0 0 0 auto; width: min(680px, 100vw); max-width: none; height: 100%; max-height: none; margin: 0;
+  padding: 0; border: 0; border-left: 1px solid var(--line); background: var(--panel); color: var(--text); overflow-y: auto; }
+dialog::backdrop { background: rgb(0 0 0 / .4); }
+.dhead { position: sticky; top: 0; z-index: 1; background: var(--panel); border-bottom: 1px solid var(--line); padding: 14px 18px;
+  display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.dhead h2 { margin: 6px 0 0; font-size: 17px; }
+.dbody { padding: 4px 18px 28px; }
+.dbody h3 { font-size: 14px; margin: 20px 0 6px; }
+.dbody p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dbody ol, .dbody ul { margin: 6px 0; padding-left: 22px; }
+.dbody li { margin: 5px 0; overflow-wrap: anywhere; }
+.dbody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 12px 0 0; font-size: 13px; }
+.dbody dt { color: var(--muted); }
+.dbody dd { margin: 0; overflow-wrap: anywhere; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; background: var(--bg); border-radius: 3px; padding: 1px 4px; }
+.cmd { display: flex; gap: 8px; align-items: flex-start; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 6px 0; }
+.cmd pre { margin: 0; flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 </style>
 </head>
 <body>
@@ -84,6 +118,24 @@ th { color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; 
   <section class="panel">
     <h2>Scan <small id="runinfo"></small></h2>
     <div class="phases" id="phases"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Issues <small id="issueinfo"></small></h2>
+    <div class="sevs" id="severities" role="group" aria-label="Open issues by severity; select one to filter the list"></div>
+    <div id="severitybar"></div>
+    <div class="wide trend" id="trendbox" hidden><table id="trend"></table></div>
+    <div class="filters">
+      <input type="search" id="fsearch" placeholder="Search check, surface or summary" aria-label="Search issues">
+      <select id="fstatus" aria-label="Status">
+        <option value="open">Open</option><option value="regressed">Regressed</option><option value="accepted">Accepted</option>
+        <option value="fixed">Fixed</option><option value="obsolete">Surface removed</option><option value="">All statuses</option>
+      </select>
+      <select id="fapp" aria-label="App"><option value="">All apps</option></select>
+      <span class="muted" id="issuecount" role="status"></span>
+    </div>
+    <div class="scroll"><table id="issues"></table></div>
+    <button class="plain" id="more" style="margin-top:10px" hidden></button>
   </section>
 
   <section class="panel">
@@ -117,10 +169,10 @@ th { color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; 
     <div class="scroll"><table id="blocked"></table></div>
   </section>
 
-  <div class="two">
-    <section class="panel"><h2>Failing checks <small id="failinfo"></small></h2><div class="scroll"><table id="fails"></table></div></section>
-    <section class="panel"><h2>Latest results <small id="recentinfo"></small></h2><div class="scroll"><table id="recent"></table></div></section>
-  </div>
+  <section class="panel">
+    <h2>Latest results <small id="recentinfo"></small></h2>
+    <div class="scroll"><table id="recent"></table></div>
+  </section>
 
   <section class="panel">
     <h2>Token usage</h2>
@@ -143,6 +195,7 @@ th { color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; 
     <div class="scroll"><table id="tokenbatches"></table></div>
   </section>
 </main>
+<dialog id="detail" aria-labelledby="detailtitle"></dialog>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -164,13 +217,15 @@ const LOOK = {
   pass: ["good", "check", "pass"], fail: ["critical", "cross", "fail"], blocked: ["warning", "lock", "blocked"],
   error: ["serious", "alert", "error"], not_applicable: ["neutral", "minus", "not applicable"],
   done: ["good", "check", "done"], running: ["run", "play", "running"], pending: ["neutral", "clock", "pending"],
+  open: ["neutral", "clock", "open"], regressed: ["critical", "alert", "regressed"], fixed: ["good", "check", "fixed"],
+  accepted: ["neutral", "lock", "accepted risk"], obsolete: ["neutral", "minus", "surface removed"],
   failed: ["critical", "cross", "failed"], skipped: ["neutral", "minus", "skipped"],
 };
 const status = (s, label) => {
   const [color, icon, text] = LOOK[s] || ["neutral", "minus", s];
   return `<span class="st"><svg class="icon c-${color}" aria-hidden="true"><use href="#i-${icon}"/></svg>${esc(label ?? text)}</span>`;
 };
-const SEVERITY = {critical: "critical", high: "critical", medium: "warning", low: "neutral", info: "neutral"};
+const SEVERITY = {critical: "critical", high: "serious", medium: "warning", low: "neutral", info: "empty"};
 const severity = s => `<span class="st"><svg class="icon c-${SEVERITY[s] || "neutral"}" aria-hidden="true"><use href="#i-alert"/></svg>${esc(s || "-")}</span>`;
 const table = (heads, rows, none) =>
   `<tr>${heads.map(h => h[0] === "#" ? `<th class="n">${esc(h.slice(1))}</th>` : `<th>${esc(h)}</th>`).join("")}</tr>` +
@@ -247,16 +302,150 @@ function renderBatches(b) {
 }
 
 function renderResults(r) {
-  r = r || {cells: 0, statuses: {}, fails: [], recent: []};
-  put("failinfo", `${num(r.fails.length)} in this run`);
-  put("fails", table(["Severity", "Check", "Surface and summary"], r.fails.map(f =>
-    `<tr><td>${severity(f.severity)}</td><td class="mono id">${esc(f.check)}</td><td><div class="mono">${esc(f.surface)}</div><div class="muted text">${
-      esc(f.summary)}</div></td></tr>`), "No failing checks in this run"));
+  r = r || {cells: 0, recent: []};
   put("recentinfo", `${plural(r.cells, "cell")} recorded in this run`);
   put("recent", table(["Time", "Status", "Check", "Surface and summary"], r.recent.map(x =>
-    `<tr><td class="n">${esc(time(x.at))}</td><td>${status(x.status)}</td><td class="mono id">${esc(x.check)}</td><td><div class="mono">${
+    `<tr${x.issue ? ` data-issue="${esc(x.issue)}"` : ""}><td class="n">${esc(time(x.at))}</td><td>${status(x.status)}</td><td class="mono id">${x.issue ? `<button class="link">${esc(x.check)}</button>` : esc(x.check)}</td><td><div class="mono">${
       esc(x.surface)}</div><div class="muted text">${esc(x.summary)}</div></td></tr>`), "No results yet"));
 }
+
+const SEVERITIES = Object.keys(SEVERITY);
+const OPEN = ["open", "regressed"];
+const PAGE_ROWS = 100;
+const issues = {version: null, rows: [], limit: PAGE_ROWS, severity: ""};
+
+// Set apart from the markup, so selecting a tile does not rebuild it and lose the focus.
+function markSeverity() {
+  for (const b of $("severities").querySelectorAll("button")) b.setAttribute("aria-pressed", b.dataset.severity === issues.severity);
+}
+
+function renderIssueSummary(s) {
+  if (!s) { put("issueinfo", ""); put("severities", '<span class="muted">No issue data yet.</span>'); return; }
+  const total = SEVERITIES.reduce((p, k) => p + s.open[k], 0);
+  const [previous, current] = s.trend.slice(-2);
+  put("issueinfo", [`${num(total)} open`, ...["accepted", "fixed"].filter(k => s.by_status[k]).map(k => `${num(s.by_status[k])} ${k}`)].join(", "));
+  const change = k => {
+    if (!current) return "";
+    const d = current.severity[k] - previous.severity[k];
+    return `<div class="muted">${d ? `${d > 0 ? "+" : "\u2212"}${num(Math.abs(d))}` : "no change"} since last scan</div>`;
+  };
+  put("severities", SEVERITIES.map(k => `<button type="button" data-severity="${k}"><b>${
+    num(s.open[k])}</b>${severity(k)}${change(k)}</button>`).join(""));
+  markSeverity();
+  put("severitybar", bar(SEVERITIES.map(k => [SEVERITY[k], s.open[k], k]), total));
+  $("trendbox").hidden = !current;
+  const most = Math.max(...s.trend.map(t => t.open), 1);
+  put("trend", table(["Open issues after scan", "", "#Critical", "#High", "#Medium", "#Low", "#Info", "#Open", "#Opened", "#Closed"],
+    s.trend.map(t => `<tr><td class="id">${esc(time(t.started_at))}</td><td style="width:40%">${
+      t.open ? bar(SEVERITIES.map(k => [SEVERITY[k], t.severity[k], k]), most, true) : ""}</td>${
+      [...SEVERITIES.map(k => t.severity[k]), t.open, t.opened, t.closed].map(v => n(num(v))).join("")}</tr>`), ""));
+}
+
+function renderIssues() {
+  const text = $("fsearch").value.trim().toLowerCase(), wanted = $("fstatus").value, app = $("fapp").value;
+  const rows = issues.rows.filter(i => (!issues.severity || i.severity === issues.severity) && (!app || i.app === app)
+    && (!wanted || i.status === wanted || (wanted === "open" && OPEN.includes(i.status)))
+    && (!text || [i.id, i.check, i.title, i.surface, i.summary].join(" ").toLowerCase().includes(text)));
+  $("issuecount").textContent = plural(rows.length, "issue");
+  put("issues", table(["Severity", "Issue", "Surface and summary", "Status"], rows.slice(0, issues.limit).map(i =>
+    `<tr data-issue="${esc(i.id)}"><td>${severity(i.severity)}</td><td style="width:30%"><button class="link">${esc(i.title || i.check)}</button><div class="muted mono">${
+      esc(i.check)}</div></td><td><div class="mono">${esc(i.surface)}</div><div class="muted text">${esc(i.summary)}</div></td><td>${
+      status(i.status)}</td></tr>`), issues.rows.length ? "No issue matches these filters" : "No issues recorded"));
+  $("more").hidden = rows.length <= issues.limit;
+  $("more").textContent = `Show ${num(Math.min(PAGE_ROWS, rows.length - issues.limit))} more`;
+}
+
+// The list can hold a thousand rows, so it is only fetched when it changed.
+async function loadIssues(version) {
+  if (!version || version === issues.version) return;
+  const res = await fetch("/api/issues", {cache: "no-store"});
+  if (!res.ok) throw new Error(res.status);
+  const d = await res.json();
+  issues.rows = d.rows; issues.version = d.version;
+  const apps = [...new Set(d.rows.map(i => i.app).filter(Boolean))].sort(), app = $("fapp").value;
+  put("fapp", '<option value="">All apps</option>' + apps.map(a => `<option>${esc(a)}</option>`).join(""));
+  $("fapp").value = apps.includes(app) ? app : "";
+  renderIssues();
+  if (openIssue()) showIssue();
+}
+
+const rich = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
+const steps = list => `<ol>${list.map(s => `<li>${rich(s)}</li>`).join("")}</ol>`;
+const general = part => part.specific ? "" : '<p class="muted">General steps for this check. None were recorded for this issue.</p>';
+const command = text => `<div class="cmd"><pre>${esc(text)}</pre><button type="button" class="plain" data-copy="${esc(text)}">Copy</button></div>`;
+const section = (title, html) => html ? `<h3>${title}</h3>${html}` : "";
+const paths = list => list.length ? `<ul>${list.map(p => `<li class="mono">${esc(p)}</li>`).join("")}</ul>` : "";
+
+function detailHtml(d) {
+  const facts = [["Surface", `<span class="mono">${esc(d.surface)}</span>`], ["App", esc(d.app)], ["Check", `<span class="mono">${esc(d.check)}</span>`],
+    ["References", esc(d.refs.join(", "))], ["First seen", esc(d.first_seen)], ["Last seen", esc(d.last_seen)], ["Issue id", `<span class="mono">${esc(d.id)}</span>`]];
+  const test = d.test && `<p class="muted">${d.test.commands.length ? "Run the recorded test from the project root, with the test account variables from the SecLab config set."
+    : "Run the recorded test with the project's test runner."} It fails while the issue is present and passes once it is fixed.</p>` +
+    (d.test.commands.length ? command(d.test.commands.join("\n")) : command(d.test.name));
+  return `<div class="dhead"><div><div>${severity(d.severity)} &nbsp; ${status(d.status)}</div><h2 id="detailtitle">${
+      esc(d.title || d.check)}</h2><div class="muted">This control failed the check.</div></div>
+      <button type="button" class="plain" data-close aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-cross"/></svg></button></div>
+    <div class="dbody">` +
+    (d.synced ? "" : '<p class="muted">Recorded by the current scan. The findings phase of the scan confirms it.</p>') +
+    (d.code_changed ? '<p class="muted">The code of this surface changed since this result. The next scan tests it again.</p>' : "") +
+    section("What was found", `<p>${rich(d.summary || "No summary recorded.")}</p>`) +
+    section("How to reproduce", general(d.reproduce) + steps(d.reproduce.steps) + (test || "")) +
+    section("Recommended fix", general(d.fix) + steps(d.fix.steps)) +
+    section("Static analysis", d.static_hits.length && `<ul>${d.static_hits.map(h => `<li><span class="mono">${esc(h.location)}</span> ${
+      esc(h.message)}<div class="muted">${esc(h.rule)}${h.reason ? `: ${esc(h.reason)}` : ""}</div></li>`).join("")}</ul>`) +
+    section("Evidence", paths(d.evidence)) + section("Source files", paths(d.source_files)) +
+    section("Details", `<dl>${facts.filter(f => f[1]).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`) +
+    section("History", `<ul>${d.history.map(h => `<li>${esc(time(h.at))}: ${esc(h.event)}${h.reason ? ` (${esc(h.reason)})` : ""}</li>`).join("")}</ul>`) +
+    section("Ask for more", '<p class="muted">Explains the issue with its test, evidence and source code:</p>' + command(`/seclab:report explain ${d.id}`)) + "</div>";
+}
+
+// The open issue is kept in the address, so it can be bookmarked and Back closes it.
+const openIssue = () => (/^#(F-[0-9a-f]{10})$/.exec(location.hash) || [])[1];
+
+async function showIssue() {
+  const id = openIssue(), dialog = $("detail");
+  if (!id) { dialog.close(); return; }
+  let html;
+  try {
+    const res = await fetch("/api/issue?id=" + id, {cache: "no-store"});
+    if (!res.ok && res.status !== 404) throw new Error(res.status);
+    html = res.ok ? detailHtml(await res.json()) : null;
+  } catch (e) {
+    if (dialog.open) return;  // keep showing what was loaded before
+  }
+  if (openIssue() !== id) return;  // another issue was opened meanwhile
+  const isNew = !dialog.open || dialog.dataset.id !== id;
+  put("detail", html || `<div class="dhead"><h2 id="detailtitle">${html === null ? "This issue no longer exists" : "The issue could not be loaded"}</h2>
+    <button type="button" class="plain" data-close>Close</button></div>`);
+  dialog.dataset.id = id;
+  if (!dialog.open) dialog.showModal();
+  if (isNew) dialog.scrollTop = 0;
+}
+
+$("severities").addEventListener("click", e => {
+  const button = e.target.closest("[data-severity]");
+  if (!button) return;
+  issues.severity = issues.severity === button.dataset.severity ? "" : button.dataset.severity;
+  issues.limit = PAGE_ROWS;
+  markSeverity();
+  renderIssues();
+});
+for (const id of ["fsearch", "fstatus", "fapp"]) $(id).addEventListener("input", () => { issues.limit = PAGE_ROWS; renderIssues(); });
+$("more").addEventListener("click", () => { issues.limit += PAGE_ROWS; renderIssues(); });
+document.addEventListener("click", e => {
+  const row = e.target.closest("tr[data-issue]");
+  if (row && !String(getSelection())) location.hash = row.dataset.issue;
+});
+$("detail").addEventListener("click", async e => {
+  const copy = e.target.closest("[data-copy]");
+  if (copy) {
+    try { await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = "Copied"; } catch (err) { copy.textContent = "Copy failed"; }
+    setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+  } else if (e.target === $("detail") || e.target.closest("[data-close]")) $("detail").close();
+});
+$("detail").addEventListener("close", () => { if (openIssue()) history.pushState(null, "", location.pathname); });
+addEventListener("hashchange", showIssue);
+if (openIssue()) showIssue();
 
 function renderTokens(t) {
   const ok = !!(t && t.available);
@@ -295,7 +484,8 @@ async function tick() {
     const res = await fetch("/api/state", {cache: "no-store"});
     if (!res.ok) throw new Error(res.status);
     const d = await res.json();
-    renderRun(d); renderCoverage(d.coverage); renderApps(d); renderBatches(d.batches); renderResults(d.results); renderTokens(d.tokens);
+    renderRun(d); renderCoverage(d.coverage); renderApps(d); renderIssueSummary(d.issues); renderBatches(d.batches); renderResults(d.results); renderTokens(d.tokens);
+    await loadIssues(d.issues && d.issues.version);
     $("live").textContent = "Live, updated " + new Date(d.generated_at).toLocaleTimeString();
     notice(d.stale.length ? `Showing the last good data for: ${d.stale.join(", ")}` : "");
   } catch (e) {

@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "dashboard"))
 import server  # noqa: E402
-from test_seclab import Base, call  # noqa: E402
+from test_seclab import Base, call, seclab  # noqa: E402
 
 ORDERS, ME = "api:GET /orders/{id}", "api:GET /me"
 
@@ -81,11 +81,12 @@ class State(DashboardBase):
         self.assertEqual(cov["apps"]["api"]["statuses"], {"fail": 2, "pass": 1, "blocked": 2, "error": 1})
         self.assertEqual([(g["reason"], g["count"]) for g in cov["blocked"]], [("target down: <request> failed", 2)])
 
-        self.assertEqual([f["severity"] for f in state["results"]["fails"]], ["critical", "low"])
+        self.assertEqual(state["issues"]["open"], {"critical": 1, "high": 0, "medium": 0, "low": 1, "info": 0})
+        self.assertEqual([r["severity"] for r in self.dashboard.issues()["rows"]], ["critical", "low"])
         self.assertEqual(state["results"]["cells"], 6)
         self.assertEqual(state["results"]["recent"][0]["check"], checks[5])
         self.assertEqual(set(state["results"]["recent"][0]),
-                         {"surface", "check", "status", "severity", "summary", "at"})
+                         {"surface", "check", "status", "severity", "summary", "at", "issue"})
 
         _, batches = call(self.root, "batches", "status")
         self.assertEqual(state["batches"]["generation"], 1)
@@ -136,8 +137,10 @@ class State(DashboardBase):
         text = (f"token {jwt} of {secrets[1]} phone {secrets[2]} / {secrets[3]}, password={secrets[4]}, "
                 f"key {secrets[5]}, opaque {secrets[6]}, digest {secrets[7]}")
         checks = self.checks(ORDERS)
-        self.record((ORDERS, checks[0], "fail", {"summary": text}), (ORDERS, checks[1], "blocked", {"reason": text}))
-        served = json.dumps(self.dashboard.state())
+        self.record((ORDERS, checks[0], "fail", {"summary": text, "reproduce": [text], "fix": text, "evidence": text}),
+                    (ORDERS, checks[1], "blocked", {"reason": text}))
+        served = json.dumps([self.dashboard.state(), self.dashboard.issues(),
+                             *(self.dashboard.issue(r["id"]) for r in self.dashboard.issues()["rows"])])
         for secret in secrets:
             self.assertNotIn(secret, served)
 
@@ -178,6 +181,79 @@ class State(DashboardBase):
                      "src/App2/UserControllerV2/getOrder is public"):
             self.assertEqual(server.scrub(text), text)
         self.assertEqual(server.scrub("on 2026-12-22 0551234567"), "on 2026-12-22 [redacted]")
+
+
+class Issues(DashboardBase):
+    def fail(self, check="AUTHZ-01", **extra):
+        self.record((ORDERS, check, "fail", {"summary": "B can read A's order", **extra}))
+        return seclab.finding_id(ORDERS, check)
+
+    def test_live_issues_equal_the_next_sync(self):
+        self.start_scan()
+        fid = self.fail()
+        row = self.dashboard.issues()["rows"][0]
+        self.assertEqual((row["id"], row["severity"], row["status"], row["app"]), (fid, "critical", "open", "api"))
+        self.assertFalse(self.dashboard.issue(fid)["synced"])
+        self.assertEqual(self.dashboard.state()["results"]["recent"][0]["issue"], fid)
+
+        call(self.root, "findings", "sync")
+        self.assertTrue(self.dashboard.issue(fid)["synced"])
+        self.record((ORDERS, "AUTHZ-01", "pass", {}))
+        live = self.dashboard.state()["issues"]
+        self.assertEqual((live["open"]["critical"], live["by_status"]), (0, {"fixed": 1}))
+        call(self.root, "findings", "sync")
+        self.assertEqual(self.dashboard.state()["issues"]["by_status"], live["by_status"])
+
+    def test_the_version_changes_only_with_the_issues(self):
+        self.start_scan()
+        version = self.dashboard.state()["issues"]["version"]
+        self.assertEqual(self.dashboard.state()["issues"]["version"], version)
+        self.assertEqual(self.dashboard.issues()["version"], version)
+        self.fail()
+        self.assertNotEqual(self.dashboard.state()["issues"]["version"], version)
+
+    def test_details_use_recorded_steps_and_fall_back_to_the_check(self):
+        self.start_scan()
+        fid = self.fail(evidence=".seclab/evidence/a.xml; backend/orders.py:1-2, backend/users.py:3")
+        issue = self.dashboard.issue(fid)
+        self.assertFalse(issue["reproduce"]["specific"] or issue["fix"]["specific"])
+        self.assertTrue(issue["reproduce"]["steps"] and issue["fix"]["steps"])
+        self.assertEqual(issue["evidence"], [".seclab/evidence/a.xml", "backend/orders.py:1-2", "backend/users.py:3"])
+        self.assertEqual(issue["source_files"], ["backend/orders.py"])
+        self.assertEqual(issue["test"]["commands"], ["export SECLAB_BASE_URL_API=http://localhost:8000", "pytest t.py::x"])
+
+        long_step = "word " * 200
+        self.fail(reproduce=["Log in as user_b", long_step], fix="Filter by owner in `get_order`")
+        issue = self.dashboard.issue(fid)
+        self.assertEqual(issue["reproduce"], {"specific": True, "steps": ["Log in as user_b", long_step.strip()]})
+        self.assertEqual(issue["fix"], {"specific": True, "steps": ["Filter by owner in `get_order`"]})
+        self.assertIsNone(self.dashboard.issue("F-0000000000"))
+
+    def test_redaction_keeps_the_guidance(self):
+        for check, guidance in json.loads(seclab.GUIDANCE_PATH.read_text()).items():
+            for step in guidance["reproduce"] + guidance["fix"]:
+                self.assertEqual(server.scrub_text(step, server.DETAIL_LIMIT), step, check)
+
+    def test_commands_only_for_runners_the_file_reveals(self):
+        self.assertEqual(server.test_commands("flows/a.yaml", None, None), ["maestro test flows/a.yaml"])
+        self.assertEqual(server.test_commands("t.py::x[$(id)]", "my-app", "http://localhost"),
+                         ["export SECLAB_BASE_URL_MY_APP=http://localhost", "pytest 't.py::x[$(id)]'"])
+        for name in ("a.test.ts::GET /me > AUTHN-01", "a.py::x, b.py::y"):
+            self.assertEqual(server.test_commands(name, "api", "http://localhost"), [])
+
+    def test_trend_replays_the_history(self):
+        runs = [("R1", "2026-12-01T00:00:00+00:00"), ("R2", "2026-12-02T00:00:00+00:00"), ("R3", "2026-12-03T00:00:00+00:00")]
+        opened, fixed = {"event": "opened", "run": "R1"}, {"event": "fixed", "run": "R2"}
+        findings = {
+            "a": {"severity": "high", "status": "open", "history": [opened]},
+            "b": {"severity": "high", "status": "regressed", "history": [opened, fixed, {"event": "regressed", "run": "R3"}]},
+            "c": {"severity": "low", "status": "accepted",
+                  "history": [opened, {"event": "accepted", "at": "2026-12-02T10:00:00+00:00"}]},
+        }
+        trend = server.issue_trend(findings, runs)
+        self.assertEqual([(t["severity"]["high"], t["severity"]["low"], t["opened"], t["closed"]) for t in trend],
+                         [(2, 1, 3, 0), (1, 0, 0, 2), (2, 0, 1, 0)])
+        self.assertEqual(server.issue_trend(findings, []), [])
 
 
 class Tokens(DashboardBase):
@@ -322,7 +398,13 @@ class Server(DashboardBase):
         self.assertNotRegex(page.decode(), r"(?:src|href)=\"(?:https?:)?//")
         status, body = self.get(port, "/api/state")
         self.assertEqual((status, json.loads(body)["run"]["id"]), (200, self.run_id))
-        self.assertEqual(self.get(port, "/api/state", host=f"evil.example:{port}")[0], 403)
+        self.record((ORDERS, "AUTHZ-01", "fail", {"summary": "x"}))
+        issue_id = json.loads(self.get(port, "/api/issues")[1])["rows"][0]["id"]
+        self.assertEqual(json.loads(self.get(port, f"/api/issue?id={issue_id}")[1])["id"], issue_id)
+        for bad in ("", "?id=", "?id=../x", "?id=F-0000000000"):
+            self.assertEqual(self.get(port, "/api/issue" + bad)[0], 404)
+        for path in ("/api/state", "/api/issues", f"/api/issue?id={issue_id}"):
+            self.assertEqual(self.get(port, path, host=f"evil.example:{port}")[0], 403)
         self.assertEqual(self.get(port, "/../server.py")[0], 404)
 
     def test_busy_port_moves_to_the_next_one(self):

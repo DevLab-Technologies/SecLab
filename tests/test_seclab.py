@@ -78,6 +78,37 @@ class Base(unittest.TestCase):
         return call(self.root, "run", "finish")
 
 
+class Guidance(Base):
+    def test_every_check_has_steps_to_reproduce_and_fix(self):
+        checks = {c["id"]: c for c in seclab.load_catalog()["checks"]}
+        self.assertEqual(set(json.loads(seclab.GUIDANCE_PATH.read_text())), set(checks))
+        for cid, check in checks.items():
+            guidance = seclab.check_guidance(check)
+            self.assertTrue(guidance["reproduce"] and guidance["fix"], cid)
+        self.assertEqual(seclab.check_guidance({"id": "LOCAL-1", "fix": "Do it"}), {"reproduce": [], "fix": ["Do it"]})
+
+    def test_findings_take_over_the_latest_result(self):
+        self.configure()
+        call(self.root, "run", "start")
+        call(self.root, "snapshot")
+        call(self.root, "inventory", "--file", self.write_inventory(self.SURFACES))
+        path = self.side / "r.json"
+
+        def record(**extra):
+            path.write_text(json.dumps([{"surface": "api:GET /me", "check": "AUTHN-01", "status": "fail",
+                                         "test_file": "t.py::x", "summary": "first", **extra}]))
+            return call(self.root, "record", "--file", str(path))
+
+        self.assertEqual(record(fix=[1])[0], 2)
+        self.assertEqual(record()[0], 0)
+        call(self.root, "findings", "sync")
+        self.assertEqual(record(summary="second", severity="low", reproduce=["a", " "], fix="b")[0], 0)
+        call(self.root, "findings", "sync")
+        finding = call(self.root, "findings", "list")[1]["findings"][0]
+        self.assertEqual([finding[k] for k in ("summary", "severity", "reproduce", "fix", "status")],
+                         ["second", "low", ["a"], ["b"], "open"])
+
+
 class Lifecycle(Base):
     def test_guard_requires_authorization_and_allowed_host(self):
         call(self.root, "init")
