@@ -50,6 +50,8 @@ These three phases run together as a pipeline of batches. Mark `static`, `author
 
 ### The loop
 
+While the scan runs, `/seclab:dashboard` shows live progress. Tell the user once when the loop starts.
+
 ```
 repeat:
   SECLAB batches next                 # claims work within the limits
@@ -66,7 +68,7 @@ until `batches next` returns complete: true and nothing is running
 
 Rules:
 - Never dispatch a batch that `batches next` did not claim, and never run two agents on the same claim. The scheduler enforces `rules.max_parallel_agents`, the execute slots that divide `max_requests_per_second` between runners, `rules.mobile_devices` and the exclusive batches.
-- Agent prompt: `Work on SecLab assignment <assignment path> (run <run>, batch <id>, stage <stage>). Read the assignment file first; it lists your items and where to write output.` Add the app's `base_url` for execute stages.
+- Agent prompt: `Work on SecLab assignment <assignment path> (run <run>, batch <id>, stage <stage>). Read the assignment file first; it lists your items and where to write output.` Add the app's `base_url` for execute stages. Keep the first sentence exactly as written, with the values filled in, at the start of the agent's first prompt: the dashboard uses it to assign token usage to batches and stages.
 - `release` puts a stage back in the queue. After 3 attempts the stage and the rest of its batch fail, and their cells remain coverage gaps; tell the user which ones and why.
 - If the session is interrupted, `run start` on resume releases the claimed batches automatically; continue with `batches next`.
 

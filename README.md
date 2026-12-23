@@ -41,6 +41,7 @@ In the project you want to test:
 | `/seclab:scan` | Runs or resumes a scan: snapshot, inventory, static analysis and audit, author tests, execute, findings, report |
 | `/seclab:scan full --new` | Abandons an active run and does a full scan |
 | `/seclab:status` | Coverage, gaps, open findings, active run, changes since the last scan |
+| `/seclab:dashboard` | Opens a live, read-only status page for the scan: coverage, running batches, failures, blockers and token usage |
 | `/seclab:report` | Regenerates the report; `accept <id> <reason>`, `explain <id>` |
 
 Test-account credentials are read from environment variables named in the config; values are never written to disk by SecLab.
@@ -86,6 +87,25 @@ Ordering is kept only where it is needed:
 - Every command that writes holds a workspace lock, so parallel agents never lose each other's results.
 
 Set `max_parallel_execute` to 1 if the app allows one session per account or tests share mutable state.
+
+## Live dashboard
+
+While a scan runs, `/seclab:dashboard` shows live progress in the browser. The page refreshes every 3 seconds and shows:
+
+- run phases, batch stages, running and failed batches of the current batch generation
+- overall coverage, with the same numbers as `seclab.py coverage`, and a breakdown per app
+- blocked cells grouped by reason, failing checks by severity, and the latest results
+- token usage of the scan per pass, stage, app and batch, and a projection for the stages still pending
+
+It can also be started by hand from the project root:
+
+```bash
+python3 <plugin>/scripts/dashboard/server.py --root . --port 5190
+```
+
+If the port is busy it uses the next free one up to 5199. The server listens on 127.0.0.1 only, never writes to `.seclab/`, and loads nothing from the network. Tokens, keys, email addresses and phone numbers are redacted from result texts by pattern before they are served.
+
+Token usage is read from the local session transcripts of the project (`~/.claude/projects/`). Only the usage numbers, message ids, timestamps and the assignment sentence of each agent prompt are used; transcript text is never served or logged.
 
 ## Workspace layout (in the target project)
 
